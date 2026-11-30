@@ -52,6 +52,7 @@ function Write-Log([string]$Message) {
 # ------------------------------------------------------------------ install
 if ($Uninstall) {
   Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
+  Unregister-ScheduledTask -TaskName "$TaskName wake" -Confirm:$false -ErrorAction SilentlyContinue
   Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" |
     Where-Object { $_.CommandLine -like '*omni-bridge.ps1*' -and $_.ProcessId -ne $PID } |
     ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
@@ -77,17 +78,33 @@ if ($Install) {
   $user = "$env:USERDOMAIN\$env:USERNAME"
   $logon = New-ScheduledTaskTrigger -AtLogOn -User $user
   # Every 5 minutes: restarts it if it ever stopped (IgnoreNew skips it while running).
+  # No WakeToRun here: wake-to-run belongs to the whole task, so this trigger
+  # woke the PC every 5 minutes all day (seen 2026-11-28).
   $watch = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 5)
-  # 7:40 every day, waking the PC from sleep, ahead of the 7:47 weekday run.
-  $morning = New-ScheduledTaskTrigger -Daily -At '7:40'
   $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
-    -StartWhenAvailable -MultipleInstances IgnoreNew -WakeToRun -ExecutionTimeLimit ([TimeSpan]::Zero) `
+    -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) `
     -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1)
   $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
-  Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $logon, $watch, $morning `
+  Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $logon, $watch `
     -Settings $settings -Principal $principal -Force | Out-Null
+
+  # The only wake: weekdays 7:35, ahead of the 7:47 run. Same command; the
+  # mutex makes it a no-op when the bridge is already running.
+  $wake = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Monday, Tuesday, Wednesday, Thursday, Friday -At '7:35'
+  $wakeSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+    -MultipleInstances IgnoreNew -WakeToRun -ExecutionTimeLimit ([TimeSpan]::Zero)
+  Register-ScheduledTask -TaskName "$TaskName wake" -Action $action -Trigger $wake `
+    -Settings $wakeSettings -Principal $principal -Force | Out-Null
+
+  # Modern Standby PCs (Surface) often ignore wake timers, or wake without
+  # Wi-Fi (2026-11-28: every 7:40 poll failed DNS). Staying awake while plugged
+  # in is the reliable fix; the screen still turns off, battery sleep unchanged.
+  & powercfg /change standby-timeout-ac 0 | Out-Null
+
   Start-ScheduledTask -TaskName $TaskName
-  Write-Host 'Installed and running. It starts whenever you sign in to Windows, and wakes the PC at 7:40.'
+  Write-Host 'Installed and running. It starts whenever you sign in to Windows.'
+  Write-Host 'While plugged in, this PC no longer goes to sleep (the screen still turns off), so the 7:47 run can reach Outlook.'
+  Write-Host 'On battery it sleeps as before, and a weekday 7:35 wake is set as a fallback.'
   Write-Host "Log: $LogPath"
   return
 }
@@ -516,7 +533,7 @@ function Invoke-Rpc([string]$Fn, $Body) {
   return Invoke-RestMethod -Method Post -Uri ($rpc + $Fn) -Headers $headers -ContentType 'application/json; charset=utf-8' -Body $bytes -TimeoutSec 30 -UseBasicParsing
 }
 
-# A PC woken by the 7:40 timer goes back to sleep after ~2 unattended minutes,
+# A PC woken by the 7:35 timer goes back to sleep after ~2 unattended minutes,
 # before the 7:47 weekday run. Telling Windows the system is in use, only in
 # that window, keeps it up; outside it the PC sleeps as normal.
 Add-Type -Namespace OmniBridge -Name Power -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint esFlags);'

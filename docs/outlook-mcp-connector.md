@@ -17,8 +17,13 @@ through `mcp_bridge_poll` / `mcp_bridge_finish` with its own token and does the
 work in classic Outlook, which is already signed in to the work mailbox.
 
 - The PC must be on and signed in to Windows (locked is fine). The task starts
-  at sign-in, restarts every 5 minutes if it stopped, and wakes the PC at 7:40.
-  If it starts Outlook itself, it does so in the background.
+  at sign-in and restarts every 5 minutes if it stopped. If it starts Outlook
+  itself, it does so in the background.
+- Sleep: the install sets "sleep when plugged in" to Never (screen still turns
+  off). This Surface uses Modern Standby, where wake timers are unreliable and
+  often wake without Wi-Fi. A separate task, "Omni Outlook bridge wake", wakes
+  it at 7:35 on weekdays as a fallback on battery. Wake-to-run is never on the
+  main task: it applies to every trigger and woke the PC every 5 minutes.
 - Queued jobs expire at 40 s, so a send can never run after Claude was told it
   failed. Job rows are deleted as soon as the answer is read.
 - It uses the first Exchange account (override with `-Mailbox`) and sets it as
