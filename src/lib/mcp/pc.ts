@@ -261,6 +261,9 @@ interface PcMail {
   importance?: string;
   preview?: string;
   folder?: string;
+  /** "replied" | "replied all" | "forwarded": what the user already did with it. */
+  replied?: string;
+  replied_utc?: string;
 }
 
 const who = (name?: string, email?: string) =>
@@ -284,6 +287,9 @@ function fmtMail(data: { messages?: PcMail[]; folders?: string[] }, args: Args, 
       m.draft ? "DRAFT" : "",
       m.attachments ? "attachments" : "",
       m.importance === "high" ? "high importance" : "",
+      m.replied
+        ? `YOU ${m.replied.toUpperCase()}${m.replied_utc ? ` ${fmtDateTime(new Date(m.replied_utc), tz)}` : ""}`
+        : "",
     ].filter(Boolean);
     const when = m.received_utc ? fmtDateTime(new Date(m.received_utc), tz) : "";
     lines.push(`${i + 1}. ${when}${flags.length ? `  [${flags.join(", ")}]` : ""}${m.folder ? `  (${m.folder})` : ""}`);
@@ -293,6 +299,9 @@ function fmtMail(data: { messages?: PcMail[]; folders?: string[] }, args: Args, 
     lines.push(`   id: ${m.id}`);
     lines.push("");
   });
+  if (msgs.some((m) => m.replied)) {
+    lines.push("YOU REPLIED / YOU FORWARDED means the user has already answered that message; it does not need a reply unless a newer message arrived after it.");
+  }
   lines.push("Use get_thread with an id to read the whole conversation.");
   return lines.join("\n");
 }
@@ -301,6 +310,8 @@ interface PcThreadMsg {
   id: string;
   from_name?: string;
   from_email?: string;
+  /** Sent by the mailbox owner (the user). */
+  from_you?: boolean;
   to?: string;
   cc?: string;
   sent_utc?: string;
@@ -316,7 +327,7 @@ function fmtThread(data: { subject?: string; messages?: PcThreadMsg[] }, tz: str
   const lines = [`Thread: ${data.subject || "(no subject)"}`, `${msgs.length} message${msgs.length === 1 ? "" : "s"}, oldest first — times in ${tz}`, ""];
   msgs.forEach((m, i) => {
     lines.push(`--- ${i + 1}/${msgs.length}${m.draft ? "  [DRAFT]" : ""}`);
-    lines.push(`From: ${who(m.from_name, m.from_email)}`);
+    lines.push(`From: ${m.from_you ? "YOU (the user), " : ""}${who(m.from_name, m.from_email)}`);
     if (m.to) lines.push(`To: ${m.to}`);
     if (m.cc) lines.push(`Cc: ${m.cc}`);
     if (m.sent_utc) lines.push(`Date: ${fmtDateTime(new Date(m.sent_utc), tz)}`);
@@ -326,6 +337,15 @@ function fmtThread(data: { subject?: string; messages?: PcThreadMsg[] }, tz: str
     lines.push(tidyText(m.body || "", per) || "(no text)");
     lines.push("");
   });
+  const sent = msgs.filter((m) => !m.draft);
+  const last = sent[sent.length - 1];
+  if (last?.from_you) {
+    lines.push(`The latest message in this thread is the user's own reply (${last.sent_utc ? fmtDateTime(new Date(last.sent_utc), tz) : "date unknown"}). Nothing here is waiting on the user unless they asked to follow up.`);
+  } else if (sent.some((m) => m.from_you)) {
+    lines.push("The user has replied earlier in this thread, but the latest message is from someone else.");
+  } else if (last) {
+    lines.push("The user has not replied in this thread.");
+  }
   lines.push("To reply, call create_draft with reply_to_id set to the id of the message you are answering.");
   return lines.join("\n");
 }

@@ -326,6 +326,8 @@ function Tool-SearchMail($a) {
   if ($a.unread_only) { $daslParts += '"urn:schemas:httpmail:read" = 0' }
 
   $all = @()
+  $convOf = @{}
+  $oldest = $null
   foreach ($f in $folders) {
     $items = $f.Items
     if ($a.since_utc) { $items = $items.Restrict("[ReceivedTime] >= '" + (Jet-Date (From-Utc $a.since_utc)) + "'") }
@@ -340,7 +342,14 @@ function Tool-SearchMail($a) {
         if ($preview.Length -gt 240) { $preview = $preview.Substring(0, 240) }
         $atts = 0
         try { $atts = $m.Attachments.Count } catch { }
+        $rs = Reply-State $m
+        try {
+          $convOf[$m.EntryID] = @{ conv = $m.ConversationID; at = [datetime]$m.ReceivedTime }
+          if (-not $oldest -or [datetime]$m.ReceivedTime -lt $oldest) { $oldest = [datetime]$m.ReceivedTime }
+        } catch { }
         $all += [ordered]@{
+          replied = $rs.kind
+          replied_utc = $rs.utc
           id = $m.EntryID
           subject = $m.Subject
           from_name = $m.SenderName
@@ -359,7 +368,51 @@ function Tool-SearchMail($a) {
     }
   }
   $sorted = @($all | Sort-Object { $_.received_utc } -Descending | Select-Object -First $limit)
+
+  # A reply from a phone or another client may not set Outlook's reply flag,
+  # so also look for anything you sent later in the same conversation.
+  if ($oldest -and $sorted.Count) {
+    $latestSent = @{}
+    try {
+      $sentItems = (Get-Folder 5).Items.Restrict("[SentOn] >= '" + (Jet-Date $oldest) + "'")
+      $n = 0
+      foreach ($s in $sentItems) {
+        if (++$n -gt 2000) { break }
+        try {
+          $c = $s.ConversationID; $t = [datetime]$s.SentOn
+          if (-not $latestSent.ContainsKey($c) -or $latestSent[$c] -lt $t) { $latestSent[$c] = $t }
+        } catch { }
+      }
+    } catch { }
+    foreach ($msg in $sorted) {
+      if ($msg.replied -or $msg.folder -eq (Get-Folder 5).Name) { continue }
+      $info = $convOf[$msg.id]
+      if ($info -and $latestSent.ContainsKey($info.conv) -and $latestSent[$info.conv] -gt $info.at) {
+        $msg.replied = 'replied'
+        $msg.replied_utc = To-Utc $latestSent[$info.conv]
+      }
+    }
+  }
   return @{ messages = $sorted; folders = @($folders | ForEach-Object { $_.Name }) }
+}
+
+# What you last did with a message in Outlook: reply, reply all or forward.
+function Reply-State($m) {
+  $PA = 'http://schemas.microsoft.com/mapi/proptag/'
+  try {
+    $kind = @{ 102 = 'replied'; 103 = 'replied all'; 104 = 'forwarded' }[[int]$m.PropertyAccessor.GetProperty($PA + '0x10810003')]
+    if (-not $kind) { return $null }
+    $utc = $null
+    # PropertyAccessor returns PT_SYSTIME values in UTC already.
+    try { $utc = ([datetime]$m.PropertyAccessor.GetProperty($PA + '0x10820040')).ToString('yyyy-MM-ddTHH:mm:ssZ') } catch { }
+    return @{ kind = $kind; utc = $utc }
+  } catch { return $null }
+}
+
+function Is-FromMe($m) {
+  try { if ($m.Parent.Name -eq (Get-Folder 5).Name) { return $true } } catch { }
+  try { if ((Smtp-Of $m) -eq $script:acct.SmtpAddress) { return $true } } catch { }
+  return $false
 }
 
 function Thread-Message($m) {
@@ -373,6 +426,7 @@ function Thread-Message($m) {
     id = $m.EntryID
     from_name = $m.SenderName
     from_email = (Smtp-Of $m)
+    from_you = (Is-FromMe $m)
     to = (Recipient-Text $m 1)
     cc = (Recipient-Text $m 2)
     sent_utc = $sent
