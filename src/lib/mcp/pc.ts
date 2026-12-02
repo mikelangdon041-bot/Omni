@@ -469,6 +469,8 @@ interface SweepRow {
   detail: string;
   extra: string;
   url: string;
+  first_seen: string;
+  first_received: string;
   last_received: string;
   email_count: number;
   entry_id: string;
@@ -486,8 +488,11 @@ async function listCleared(userId: string, args: Args, tz: string): Promise<Resu
   if (!Number.isFinite(limitRaw) || limitRaw < 1) throw new ToolError("limit must be a positive number");
   let q = createAdminClient()
     .from("mail_sweep_items")
-    .select("id,source,title,detail,extra,url,last_received,email_count,trashed_at,restored_at")
+    .select("id,source,title,detail,extra,url,first_seen,first_received,last_received,email_count,trashed_at,restored_at")
     .eq("user_id", userId)
+    // Newest FIRST APPEARANCE first: a job reposted in today's email stays where
+    // it was instead of looking new.
+    .order("first_received", { ascending: false })
     .order("last_received", { ascending: false })
     .limit(Math.min(500, Math.floor(limitRaw)));
   if (source) q = q.eq("source", source);
@@ -501,20 +506,32 @@ async function listCleared(userId: string, args: Args, tz: string): Promise<Resu
     detail: r.detail,
     extra: r.extra,
     url: r.url,
+    /** Date of the earliest email it appeared in. */
+    first_received: r.first_received,
+    /** Date of the newest email it appeared in. */
     received: r.last_received,
+    /** When it was added to this list: the page marks rows added since the last visit as new. */
+    added: r.first_seen,
     emails: r.email_count,
     cleared: r.trashed_at,
     restored: r.restored_at,
     restorable: restorable(r as SweepRow),
   }));
-  const lines = rows.length ? [`${rows.length} cleared item${rows.length === 1 ? "" : "s"}, newest first — times in ${tz}`] : ["Nothing has been cleared yet."];
+  const lines = rows.length
+    ? [`${rows.length} cleared item${rows.length === 1 ? "" : "s"}, newest first by when each FIRST appeared (a repost of an older job keeps its first date) — times in ${tz}`]
+    : ["Nothing has been cleared yet."];
   for (const s of SOURCES) {
     const group = items.filter((i) => i.source === s);
     if (!group.length) continue;
     lines.push("", `${SOURCE_NAMES[s]} (${group.length})`);
     for (const i of group) {
-      const bits = [i.detail, i.extra, i.emails > 1 ? `in ${i.emails} emails` : "", i.restored ? "back in Inbox" : i.restorable ? "" : "no longer in Trash"].filter(Boolean);
-      lines.push(`- ${fmtDateTime(new Date(i.received), tz)}  ${i.title}${bits.length ? `  (${bits.join("; ")})` : ""}`);
+      const bits = [
+        i.detail,
+        i.extra,
+        i.emails > 1 ? `in ${i.emails} emails, latest ${fmtDay(new Date(i.received), tz)}` : "",
+        i.restored ? "back in Inbox" : i.restorable ? "" : "no longer in Trash",
+      ].filter(Boolean);
+      lines.push(`- first seen ${fmtDateTime(new Date(i.first_received), tz)}  ${i.title}${bits.length ? `  (${bits.join("; ")})` : ""}`);
       if (i.url) lines.push(`  ${i.url}`);
       lines.push(`  id: ${i.id}`);
     }
