@@ -26,6 +26,9 @@ param(
   [switch]$Uninstall,
   [string]$Token,
   [string]$Mailbox,
+  # Optional: a second Outlook account whose LinkedIn job alerts, Slickdeals and
+  # Capital One emails are listed (list_cleared_mail) and moved to its Trash.
+  [string]$SweepMailbox,
   [string]$Site = 'https://omni-nine-navy.vercel.app',
   # Self-test: run one tool locally and print the JSON, without the queue.
   [string]$Test,
@@ -68,7 +71,11 @@ if ($Install) {
   if ($PSCommandPath -ne $self) { Copy-Item -LiteralPath $PSCommandPath -Destination $self -Force }
   $cfg = Invoke-RestMethod -Uri ($Site.TrimEnd('/') + '/api/mcp/bridge-config') -UseBasicParsing
   if (-not $cfg.supabase_url) { throw "Couldn't read the bridge settings from $Site." }
-  @{ token = $Token; supabase_url = $cfg.supabase_url; anon_key = $cfg.anon_key; mailbox = $Mailbox } |
+  # A re-install keeps the alert-clearing mailbox unless a new one is given.
+  if (-not $SweepMailbox -and (Test-Path $ConfigPath)) {
+    try { $SweepMailbox = [string](Get-Content $ConfigPath -Raw | ConvertFrom-Json).sweep_mailbox } catch { }
+  }
+  @{ token = $Token; supabase_url = $cfg.supabase_url; anon_key = $cfg.anon_key; mailbox = $Mailbox; sweep_mailbox = $SweepMailbox } |
     ConvertTo-Json | Set-Content -Path $ConfigPath -Encoding ASCII
 
   $ps = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
@@ -549,9 +556,112 @@ function Tool-CreateEvent($a) {
   return @{ id = $id }
 }
 
+# ------------------------------------------------------------------ cleared mail
+# Alert emails in a second mailbox (bridge.json "sweep_mailbox"). Every 15
+# minutes each one's jobs, deal or headline is recorded (mcp_bridge_sweep) and
+# the email moves to that mailbox's Trash. restore_mail moves one back.
+# Only the extracted line is sent, never the body.
+$SWEEP_SOURCES = @(
+  @{ source = 'linkedin'; filter = '"urn:schemas:httpmail:fromemail" = ''jobalerts-noreply@linkedin.com''' },
+  @{ source = 'slickdeals'; filter = '"urn:schemas:httpmail:fromemail" LIKE ''%slickdeals.net''' },
+  @{ source = 'capitalone'; filter = '"urn:schemas:httpmail:fromemail" LIKE ''%capitalone%''' }
+)
+$MSGID = 'http://schemas.microsoft.com/mapi/proptag/0x1035001F'
+
+function Get-SweepStore {
+  $want = if ($script:cfg) { [string]$script:cfg.sweep_mailbox } else { '' }
+  if (-not $want) { throw 'No mailbox is set up for clearing alerts (sweep_mailbox in bridge.json).' }
+  for ($i = 1; $i -le $script:ns.Accounts.Count; $i++) {
+    $a = $script:ns.Accounts.Item($i)
+    if ($a.SmtpAddress -eq $want) { return $a.DeliveryStore }
+  }
+  throw "Outlook on this PC has no account $want."
+}
+
+function Clean-Line([string]$s) { return ($s -replace '[\u034F\u200B-\u200D\u00AD\uFEFF]', '' -replace '\s+', ' ').Trim() }
+function Subject-Item($m) {
+  $s = Clean-Line $m.Subject
+  return @{ item_key = 'subject:' + $s.ToLower(); title = $s; detail = ''; extra = ''; url = '' }
+}
+
+# One entry per job card: "Title [link]" then "Company - Location", then pay.
+function Parse-LinkedIn($m) {
+  $t = [string]$m.Body
+  $t = [regex]::Replace($t, '<https?://www\.linkedin\.com/comm/jobs/view/(\d+)[^>]*>', ' [JOB $1] ')
+  $t = [regex]::Replace($t, '<https?://[^>]*>', ' ')
+  $lines = @($t -split '\r?\n' | ForEach-Object { Clean-Line $_ } | Where-Object { $_ })
+  $jobs = @(); $seen = @{}
+  for ($i = 0; $i -lt $lines.Count; $i++) {
+    $mm = [regex]::Match($lines[$i], '^(.*?)\s*\[JOB (\d+)\]$')
+    if (-not $mm.Success) { continue }
+    $title = $mm.Groups[1].Value.Trim()
+    $id = $mm.Groups[2].Value
+    if (-not $title -or $title -match '\[JOB' -or $seen.ContainsKey($id)) { continue }
+    $seen[$id] = $true
+    $detail = ''; $extra = ''
+    if ($i + 1 -lt $lines.Count -and $lines[$i + 1] -match ' \u00B7 ') { $detail = $lines[$i + 1] -replace ' \u00B7 ', ' - ' }
+    if ($i + 2 -lt $lines.Count -and $lines[$i + 2] -match '^\$[\d,.]+K?') { $extra = $lines[$i + 2] }
+    $jobs += @{ item_key = $id; title = $title; detail = $detail; extra = $extra; url = "https://www.linkedin.com/jobs/view/$id/" }
+  }
+  if (-not $jobs.Count) { $jobs += Subject-Item $m }
+  return $jobs
+}
+
+# The deal is the subject; the alert it matched is in the first line.
+function Parse-Slickdeals($m) {
+  $it = Subject-Item $m
+  $mm = [regex]::Match([string]$m.Body, 'matches your alert for [\u201C"]([^\u201D"]{1,120})[\u201D"]')
+  if ($mm.Success) { $it.detail = 'Alert: ' + $mm.Groups[1].Value }
+  return @($it)
+}
+
+function Parse-Alert($Source, $m) {
+  switch ($Source) {
+    'linkedin' { return @(Parse-LinkedIn $m) }
+    'slickdeals' { return @(Parse-Slickdeals $m) }
+    default { return @(Subject-Item $m) }
+  }
+}
+
+# Preview what a sweep would record, moving nothing (for -Test).
+function Tool-SweepPreview($a) {
+  $inbox = (Get-SweepStore).GetDefaultFolder(6)
+  $out = @()
+  foreach ($src in $SWEEP_SOURCES) {
+    foreach ($m in $inbox.Items.Restrict('@SQL=' + $src.filter)) {
+      foreach ($it in (Parse-Alert $src.source $m)) { $it.source = $src.source; $it.received = To-Utc $m.ReceivedTime; $out += $it }
+    }
+  }
+  return @{ items = $out }
+}
+
+function Tool-RestoreMail($a) {
+  $store = Get-SweepStore
+  $inbox = $store.GetDefaultFolder(6)
+  $trash = $store.GetDefaultFolder(3)
+  $m = $null
+  try { $m = $script:ns.GetItemFromID([string]$a.entry_id, $store.StoreID) } catch { }
+  if ($m) {
+    $where = $m.Parent.EntryID
+    if ($where -eq $inbox.EntryID) { return @{ restored = $true; already = $true } }
+    if ($where -ne $trash.EntryID) { $m = $null }
+  }
+  if (-not $m -and $a.message_id) {
+    # The Outlook id can change once Gmail syncs a move; the Message-ID does not.
+    $q = '@SQL="' + $MSGID + '" = ''' + (Dasl-Escape ([string]$a.message_id)) + ''''
+    if ($inbox.Items.Restrict($q).Count) { return @{ restored = $true; already = $true } }
+    $m = $trash.Items.Restrict($q).GetFirst()
+  }
+  if (-not $m) { throw 'That email is no longer in Trash. Gmail empties Trash after 30 days.' }
+  $null = $m.Move($inbox)
+  return @{ restored = $true; already = $false }
+}
+
 function Invoke-Tool([string]$Name, $ToolArgs) {
   Get-Outlook
   switch ($Name) {
+    'restore_mail' { return Tool-RestoreMail $ToolArgs }
+    'sweep_preview' { return Tool-SweepPreview $ToolArgs }
     'list_events' { return Tool-ListEvents $ToolArgs }
     'search_mail' { return Tool-SearchMail $ToolArgs }
     'get_thread' { return Tool-GetThread $ToolArgs }
@@ -563,6 +673,7 @@ function Invoke-Tool([string]$Name, $ToolArgs) {
 }
 
 if ($Test) {
+  if (Test-Path $ConfigPath) { $script:cfg = Get-Content $ConfigPath -Raw | ConvertFrom-Json }
   # -TestArgs @C:\path\args.json reads the arguments from a file.
   $json = if ($TestArgs.StartsWith('@')) { Get-Content -Raw -Encoding UTF8 $TestArgs.Substring(1) } else { $TestArgs }
   $r = Invoke-Tool $Test ($json | ConvertFrom-Json)
@@ -599,11 +710,76 @@ function Stay-AwakeInMorning {
   if ($weekday -and $mins -ge 455 -and $mins -le 510) { [void][OmniBridge.Power]::SetThreadExecutionState(0x00000001) }
 }
 
+# Cleared mail: record first-hand what each email said, then move it to Trash.
+# Records that could not be sent wait in sweep-pending.json for the next run.
+$SweepPending = Join-Path $Dir 'sweep-pending.json'
+$SWEEP_EVERY_MIN = 15
+$SWEEP_MAX_EMAILS = 30   # per run, so a backlog never blocks Claude's calls for long
+$script:lastSweep = [datetime]::MinValue
+
+function Send-SweepRecords($Items) {
+  $all = @()
+  if (Test-Path $SweepPending) { try { $all = @(Get-Content $SweepPending -Raw | ConvertFrom-Json) } catch { } }
+  $all += @($Items)
+  if (-not $all.Count) { return }
+  try {
+    $null = Invoke-Rpc 'mcp_bridge_sweep' @{ p_token = $script:cfg.token; p_items = $all }
+    Remove-Item $SweepPending -ErrorAction SilentlyContinue
+  } catch {
+    ConvertTo-Json -InputObject $all -Depth 4 | Set-Content $SweepPending -Encoding UTF8
+    Write-Log "sweep: record failed, kept $($all.Count) for retry: $($_.Exception.Message)"
+  }
+}
+
+function Invoke-Sweep {
+  if (-not $script:cfg.sweep_mailbox) { return }
+  Get-Outlook
+  $store = Get-SweepStore
+  $inbox = $store.GetDefaultFolder(6)
+  $trash = $store.GetDefaultFolder(3)
+  $batch = @{}
+  $moved = 0
+  foreach ($src in $SWEEP_SOURCES) {
+    # Collect first: moving items while walking a Restrict result skips some.
+    $found = @()
+    foreach ($m in $inbox.Items.Restrict('@SQL=' + $src.filter)) { $found += $m; if ($found.Count -ge $SWEEP_MAX_EMAILS) { break } }
+    foreach ($m in $found) {
+      if ($moved -ge $SWEEP_MAX_EMAILS) { break }
+      try {
+        $items = @(Parse-Alert $src.source $m)
+        $received = To-Utc $m.ReceivedTime
+        $mid = ''
+        try { $mid = [string]$m.PropertyAccessor.GetProperty($MSGID) } catch { }
+        $inTrash = $m.Move($trash)
+        $moved++
+        foreach ($it in $items) {
+          $key = $src.source + '|' + $it.item_key
+          if ($batch.ContainsKey($key)) {
+            $b = $batch[$key]; $b.count++
+            if ($received -gt $b.received) { $b.received = $received; $b.entry_id = $inTrash.EntryID; $b.message_id = $mid }
+          } else {
+            $it.source = $src.source; $it.received = $received; $it.entry_id = $inTrash.EntryID; $it.message_id = $mid; $it.count = 1
+            $batch[$key] = $it
+          }
+        }
+      } catch { Write-Log "sweep: skipped one $($src.source) email: $($_.Exception.Message)" }
+    }
+  }
+  Send-SweepRecords @($batch.Values)
+  if ($moved) { Write-Log "sweep: $moved emails to Trash, $($batch.Count) items recorded" }
+  # A full run means more are waiting: come back in a minute, not fifteen.
+  if ($moved -ge $SWEEP_MAX_EMAILS) { $script:lastSweep = (Get-Date).AddMinutes(1 - $SWEEP_EVERY_MIN) }
+}
+
 Write-Log 'started'
 $note = 'ok'
 $failures = 0
 while ($true) {
   Stay-AwakeInMorning
+  if (((Get-Date) - $script:lastSweep).TotalMinutes -ge $SWEEP_EVERY_MIN) {
+    $script:lastSweep = Get-Date
+    try { Invoke-Sweep } catch { Write-Log "sweep failed: $($_.Exception.Message)"; $script:ol = $null }
+  }
   try {
     $job = Invoke-Rpc 'mcp_bridge_poll' @{ p_token = $script:cfg.token; p_note = $note }
     $failures = 0

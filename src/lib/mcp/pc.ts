@@ -21,7 +21,7 @@ import { checkTimeZone, fmtDateTime, fmtDay, fmtTime, parseWhen } from "./time";
 import { bodyHtml, bool, recipients, str, tidyText, type Recipient } from "./tools";
 
 type Args = Record<string, unknown>;
-type Result = { content: { type: "text"; text: string }[]; isError?: boolean };
+type Result = { content: { type: "text"; text: string }[]; structuredContent?: Record<string, unknown>; isError?: boolean };
 
 /** How recent the bridge's last check-in must be to count as online. It polls every ~1.5 s. */
 const ONLINE_MS = 20_000;
@@ -421,9 +421,133 @@ async function sendOnce(userId: string, shaped: Args): Promise<Record<string, un
   }
 }
 
+// ---------------------------------------------------------- cleared mail
+//
+// The bridge moves LinkedIn job alerts, Slickdeals and Capital One emails in a
+// second mailbox to its Trash every 15 minutes and records each job, deal or
+// alert in mail_sweep_items (migration 0044). These two tools list them and
+// bring one email back; the Cleared Mail artifact page calls both.
+
+const SOURCES = ["linkedin", "slickdeals", "capitalone"] as const;
+const SOURCE_NAMES: Record<string, string> = { linkedin: "LinkedIn jobs", slickdeals: "Slickdeals", capitalone: "Capital One" };
+/** Gmail deletes Trash for good after 30 days. */
+const TRASH_DAYS = 30;
+
+export const PC_TOOLS = [
+  {
+    name: "list_cleared_mail",
+    title: "List cleared alert emails",
+    description:
+      "List the LinkedIn job alerts, Slickdeals deals and Capital One alerts the PC moved out of the user's alerts mailbox into Trash: one entry per job, deal or alert (a job repeated across emails is listed once), newest first. Each has an id for restore_cleared_mail.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        source: { type: "string", enum: [...SOURCES], description: "Only one kind. Omit for all three." },
+        limit: { type: "number", description: "Maximum entries, 1-500. Default 300." },
+      },
+    },
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  },
+  {
+    name: "restore_cleared_mail",
+    title: "Bring a cleared email back",
+    description:
+      "Move the email behind one list_cleared_mail entry from Trash back to the Inbox. Works only within 30 days of it being cleared (Gmail empties Trash after that).",
+    inputSchema: {
+      type: "object",
+      properties: { id: { type: "string", description: "An id from list_cleared_mail." } },
+      required: ["id"],
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+];
+
+interface SweepRow {
+  id: string;
+  source: string;
+  title: string;
+  detail: string;
+  extra: string;
+  url: string;
+  last_received: string;
+  email_count: number;
+  entry_id: string;
+  message_id: string;
+  trashed_at: string;
+  restored_at: string | null;
+}
+
+const restorable = (r: SweepRow) => !r.restored_at && Date.now() - new Date(r.trashed_at).getTime() < TRASH_DAYS * 86400_000;
+
+async function listCleared(userId: string, args: Args, tz: string): Promise<Result> {
+  const source = str(args, "source");
+  if (source && !SOURCES.includes(source as (typeof SOURCES)[number])) throw new ToolError(`source must be one of ${SOURCES.join(", ")}`);
+  const limitRaw = args.limit === undefined ? 300 : Number(args.limit);
+  if (!Number.isFinite(limitRaw) || limitRaw < 1) throw new ToolError("limit must be a positive number");
+  let q = createAdminClient()
+    .from("mail_sweep_items")
+    .select("id,source,title,detail,extra,url,last_received,email_count,trashed_at,restored_at")
+    .eq("user_id", userId)
+    .order("last_received", { ascending: false })
+    .limit(Math.min(500, Math.floor(limitRaw)));
+  if (source) q = q.eq("source", source);
+  const { data, error } = await q;
+  if (error) throw new Error(`sweep list failed: ${error.code}`);
+  const rows = (data || []) as SweepRow[];
+  const items = rows.map((r) => ({
+    id: r.id,
+    source: r.source,
+    title: r.title,
+    detail: r.detail,
+    extra: r.extra,
+    url: r.url,
+    received: r.last_received,
+    emails: r.email_count,
+    cleared: r.trashed_at,
+    restored: r.restored_at,
+    restorable: restorable(r as SweepRow),
+  }));
+  const lines = rows.length ? [`${rows.length} cleared item${rows.length === 1 ? "" : "s"}, newest first — times in ${tz}`] : ["Nothing has been cleared yet."];
+  for (const s of SOURCES) {
+    const group = items.filter((i) => i.source === s);
+    if (!group.length) continue;
+    lines.push("", `${SOURCE_NAMES[s]} (${group.length})`);
+    for (const i of group) {
+      const bits = [i.detail, i.extra, i.emails > 1 ? `in ${i.emails} emails` : "", i.restored ? "back in Inbox" : i.restorable ? "" : "no longer in Trash"].filter(Boolean);
+      lines.push(`- ${fmtDateTime(new Date(i.received), tz)}  ${i.title}${bits.length ? `  (${bits.join("; ")})` : ""}`);
+      if (i.url) lines.push(`  ${i.url}`);
+      lines.push(`  id: ${i.id}`);
+    }
+  }
+  return { content: [{ type: "text", text: lines.join("\n") }], structuredContent: { items } };
+}
+
+async function restoreCleared(userId: string, args: Args): Promise<Result> {
+  const id = str(args, "id");
+  if (!id || !/^[0-9a-f-]{36}$/i.test(id)) throw new ToolError("id is required (an id from list_cleared_mail)");
+  const admin = createAdminClient();
+  const { data: row } = await admin
+    .from("mail_sweep_items")
+    .select("id,source,title,entry_id,message_id,trashed_at,restored_at")
+    .eq("user_id", userId)
+    .eq("id", id)
+    .maybeSingle();
+  if (!row) throw new ToolError("No cleared item with that id.");
+  const data = await relay(userId, "restore_mail", { entry_id: row.entry_id, message_id: row.message_id });
+  const restoredAt = new Date().toISOString();
+  await admin.from("mail_sweep_items").update({ restored_at: restoredAt }).eq("id", id).eq("user_id", userId);
+  const already = !!data.already;
+  return {
+    content: [{ type: "text", text: `${already ? "Already in the Inbox" : "Moved back to the Inbox"}: ${row.title}` }],
+    structuredContent: { id, restored: restoredAt, already },
+  };
+}
+
 export async function callPcTool(userId: string, name: string, args: Args): Promise<Result> {
   try {
     const tz = checkTimeZone(typeof args?.timezone === "string" ? args.timezone : undefined);
+    if (name === "list_cleared_mail") return await listCleared(userId, args || {}, tz);
+    if (name === "restore_cleared_mail") return await restoreCleared(userId, args || {});
     const shaped = shape(name, args || {});
     const data = name === "send_mail" ? await sendOnce(userId, shaped) : await relay(userId, name, shaped);
     return { content: [{ type: "text", text: format(name, data, shaped, tz) }] };

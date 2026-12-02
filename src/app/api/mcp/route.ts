@@ -7,7 +7,7 @@ import {
   verifyAccessToken,
   type Principal,
 } from "@/lib/mcp/oauth";
-import { callPcTool } from "@/lib/mcp/pc";
+import { PC_TOOLS, callPcTool } from "@/lib/mcp/pc";
 import { TOOLS, callTool } from "@/lib/mcp/tools";
 
 export const runtime = "nodejs";
@@ -30,7 +30,8 @@ const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05
 const INSTRUCTIONS = `Outlook mail and calendar for the signed-in user.
 - Read tools (list_events, search_mail, get_thread) return plain text with an id for every item (and an Outlook web link when one is available; include links when you report items).
 - Sending is two steps: create_draft saves a draft and returns draft_id; send_mail sends only that draft. Never call send_mail unless the user asked for the email to be sent (or the task you were given explicitly says to send).
-- create_event sends invitations to attendees as soon as it runs.`;
+- create_event sends invitations to attendees as soon as it runs.
+- list_cleared_mail lists LinkedIn job alerts, Slickdeals deals and Capital One alerts the PC cleared out of the user's alerts mailbox; restore_cleared_mail brings one email back to the Inbox. Only restore when the user asks.`;
 
 interface RpcMessage {
   jsonrpc?: string;
@@ -84,7 +85,8 @@ async function handle(msg: RpcMessage, who: Principal): Promise<object | null> {
     case "ping":
       return { jsonrpc: "2.0", id, result: {} };
     case "tools/list":
-      return { jsonrpc: "2.0", id, result: { tools: TOOLS } };
+      // Cleared mail lives on the PC, so only the PC route offers those tools.
+      return { jsonrpc: "2.0", id, result: { tools: who.kind === "pc" ? [...TOOLS, ...PC_TOOLS] : TOOLS } };
     case "tools/call": {
       const name = String(params.name || "");
       const args = (params.arguments as Record<string, unknown>) || {};
