@@ -50,6 +50,7 @@ import {
 } from "@/lib/writer/hooks";
 import { useOutlookSignIn } from "@/lib/outlook-remember";
 import { MeetingCard } from "@/components/outlook/MeetingCard";
+import { replaceOwnPart } from "@/lib/writer/compose-html";
 import { FollowupCard } from "@/components/outlook/FollowupCard";
 import {
   cleanEmail,
@@ -86,6 +87,13 @@ type OfficeBody = {
   // Optional on purpose: a message you are only reading does not have this at
   // all, and calling it there throws rather than failing politely.
   setSelectedDataAsync?: (
+    data: string,
+    options: { coercionType: string },
+    callback: (result: { status: string; error?: { message: string } }) => void,
+  ) => void;
+  // The whole body, compose only (Mailbox 1.3). What "Add to email" uses to
+  // swap your draft for the finished piece; see lib/writer/compose-html.ts.
+  setAsync?: (
     data: string,
     options: { coercionType: string },
     callback: (result: { status: string; error?: { message: string } }) => void,
@@ -379,6 +387,8 @@ export default function OutlookPage() {
   const [generating, setGenerating] = useState(false);
   const [error, setError] = useState("");
   const [inserted, setInserted] = useState(false);
+  // The draft as it was before "Add to email" replaced it, for Undo.
+  const [undoBody, setUndoBody] = useState<string | null>(null);
 
   // The same dials as the workspace, so you never have to go there to set
   // them — but folded away, because most replies need none of them. Answering
@@ -1228,6 +1238,7 @@ export default function OutlookPage() {
   // Back to the intake, to write it again from scratch a different way.
   function startOver() {
     if (saveTimer.current) clearTimeout(saveTimer.current);
+    setUndoBody(null);
     pendingRef.current = {};
     setResultDoc(null);
     setResultContent("");
@@ -1314,9 +1325,63 @@ export default function OutlookPage() {
     }
   }
 
+  /**
+   * "Add to email" in a draft: the finished piece REPLACES what you had
+   * written, keeping Outlook's signature and the quoted thread below it.
+   * Inserting at the cursor left the old draft in place with the new one
+   * pasted into the middle of it. The draft as it was is kept for Undo.
+   */
+  function replaceDraft(html: string, useSig: boolean) {
+    const Office = window.Office;
+    const item = Office?.context?.mailbox?.item;
+    if (!Office || !item) return;
+    const set = item.body.setAsync;
+    if (typeof set !== "function") return insertHtml(html, useSig);
+    try {
+      item.body.getAsync(Office.CoercionType.Html, (r) => {
+        if (r.status !== Office.AsyncResultStatus.Succeeded) return insertHtml(html, useSig);
+        const before = r.value || "";
+        const piece = toOutlookHtml(html, signatureFor(useSig), bodyFont);
+        const { html: next, replaced } = replaceOwnPart(before, piece);
+        // Never take the thread with it. If what would go holds text from the
+        // quoted message, or far more than the draft that was read, the seam
+        // was not found: fall back to the cursor rather than lose anything.
+        const gone = htmlToPlain(replaced).replace(/\s+/g, " ");
+        const quoted = (messages[0]?.body || "").replace(/\s+/g, " ").trim().slice(0, 60);
+        if ((quoted.length > 20 && gone.includes(quoted)) || gone.length > typed.length + 800) {
+          insertHtml(html, useSig);
+          setError("Couldn't tell your draft apart from the rest of the email, so it went in at the cursor.");
+          return;
+        }
+        set.call(item.body, next, { coercionType: Office.CoercionType.Html }, (res) => {
+          if (res.status === Office.AsyncResultStatus.Succeeded) {
+            setUndoBody(before);
+            setInserted(true);
+            setTimeout(() => setInserted(false), 2500);
+          } else {
+            setError(res.error?.message || "Outlook wouldn't take it");
+          }
+        });
+      });
+    } catch (e) {
+      setError((e as Error).message || "Outlook wouldn't take it");
+    }
+  }
+
+  function undoReplace() {
+    const Office = window.Office;
+    const item = Office?.context?.mailbox?.item;
+    const set = item?.body.setAsync;
+    if (!Office || !item || undoBody === null || typeof set !== "function") return;
+    set.call(item.body, undoBody, { coercionType: Office.CoercionType.Html }, (res) => {
+      if (res.status === Office.AsyncResultStatus.Succeeded) setUndoBody(null);
+      else setError(res.error?.message || "Outlook wouldn't put it back");
+    });
+  }
+
   /** Put a finished piece into an email, whichever way this window allows. */
   function sendToOutlook(html: string, useSig: boolean, all = true) {
-    if (email?.composing) insertHtml(html, useSig);
+    if (email?.composing) replaceDraft(html, useSig);
     else openReply(html, useSig, all);
   }
 
@@ -2134,6 +2199,15 @@ export default function OutlookPage() {
                       dense
                     />
 
+                    {email.composing && undoBody !== null && (
+                      <button
+                        onClick={undoReplace}
+                        className="w-full rounded-lg border border-border px-3 py-1.5 text-[11px] font-medium text-muted transition hover:text-ink"
+                      >
+                        Undo: put my draft back
+                      </button>
+                    )}
+
                     <div className="flex gap-2">
                       <button
                         onClick={() =>
@@ -2147,10 +2221,14 @@ export default function OutlookPage() {
                       >
                         {inserted
                           ? email.composing
-                            ? "Dropped in ✓"
+                            ? typed
+                              ? "Replaced ✓"
+                              : "Added ✓"
                             : "Opened ✓"
                           : email.composing
-                            ? "Add to email"
+                            ? typed
+                              ? "Replace my draft with this"
+                              : "Add to email"
                             : onThread
                               ? "Reply all"
                               : "Reply"}
@@ -2316,7 +2394,11 @@ export default function OutlookPage() {
                     {recent.map((d) => (
                       <li key={d.id}>
                         <button
-                          onClick={() => insertIntoReply(d)}
+                          onClick={() =>
+                            email?.composing
+                              ? insertHtml(d.content, d.context?.useSignature !== false)
+                              : insertIntoReply(d)
+                          }
                           className="w-full rounded-lg border border-border bg-canvas p-2.5 text-left transition hover:border-[var(--accent)]"
                         >
                           <span className="block truncate text-xs font-medium">
