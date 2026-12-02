@@ -653,8 +653,25 @@ function Tool-RestoreMail($a) {
     $m = $trash.Items.Restrict($q).GetFirst()
   }
   if (-not $m) { throw 'That email is no longer in Trash. Gmail empties Trash after 30 days.' }
+  $mid = [string]$a.message_id
+  if (-not $mid) { try { $mid = [string]$m.PropertyAccessor.GetProperty($MSGID) } catch { } }
+  Add-Kept $mid
   $null = $m.Move($inbox)
   return @{ restored = $true; already = $false }
+}
+
+# Emails brought back to the Inbox stay there: the sweep skips their Message-IDs.
+$KeptPath = Join-Path $Dir 'sweep-kept.json'
+function Get-Kept {
+  $h = @{}
+  if (Test-Path $KeptPath) { try { foreach ($k in @(Get-Content $KeptPath -Raw | ConvertFrom-Json)) { if ($k) { $h[[string]$k] = $true } } } catch { } }
+  return $h
+}
+function Add-Kept([string]$Mid) {
+  if (-not $Mid) { return }
+  $h = Get-Kept
+  $h[$Mid] = $true
+  ConvertTo-Json -InputObject @($h.Keys) | Set-Content $KeptPath -Encoding UTF8
 }
 
 function Invoke-Tool([string]$Name, $ToolArgs) {
@@ -739,17 +756,23 @@ function Invoke-Sweep {
   $trash = $store.GetDefaultFolder(3)
   $batch = @{}
   $moved = 0
+  $kept = Get-Kept
   foreach ($src in $SWEEP_SOURCES) {
     # Collect first: moving items while walking a Restrict result skips some.
     $found = @()
-    foreach ($m in $inbox.Items.Restrict('@SQL=' + $src.filter)) { $found += $m; if ($found.Count -ge $SWEEP_MAX_EMAILS) { break } }
-    foreach ($m in $found) {
+    foreach ($m in $inbox.Items.Restrict('@SQL=' + $src.filter)) {
+      $mid = ''
+      try { $mid = [string]$m.PropertyAccessor.GetProperty($MSGID) } catch { }
+      if ($mid -and $kept.ContainsKey($mid)) { continue }
+      $found += , @($m, $mid)
+      if ($found.Count -ge $SWEEP_MAX_EMAILS) { break }
+    }
+    foreach ($pair in $found) {
       if ($moved -ge $SWEEP_MAX_EMAILS) { break }
+      $m = $pair[0]; $mid = $pair[1]
       try {
         $items = @(Parse-Alert $src.source $m)
         $received = To-Utc $m.ReceivedTime
-        $mid = ''
-        try { $mid = [string]$m.PropertyAccessor.GetProperty($MSGID) } catch { }
         $inTrash = $m.Move($trash)
         $moved++
         foreach ($it in $items) {

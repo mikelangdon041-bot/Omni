@@ -35,6 +35,26 @@ work in classic Outlook, which is already signed in to the work mailbox.
   Self-test one tool locally: `omni-bridge.ps1 -Test list_events -TestArgs @args.json`.
   Log: `%LOCALAPPDATA%\Omni\bridge.log` (tool names and timings only).
 
+### Cleared mail (PC route only)
+
+A second Outlook account on the PC can be kept clear of alert emails: set
+`sweep_mailbox` in `%LOCALAPPDATA%\Omni\bridge.json` (or install with
+`-SweepMailbox you@gmail.com`). Every 15 minutes the bridge takes LinkedIn job
+alerts (`jobalerts-noreply@linkedin.com`), Slickdeals and Capital One emails
+from that Inbox, records each job (one row per LinkedIn job id, however many
+emails repeat it), deal or alert headline in `mail_sweep_items` (migration
+0044, through `mcp_bridge_sweep`), and moves the email to that mailbox's Trash.
+At most 30 emails per run; a full run comes back after a minute.
+
+- `list_cleared_mail` lists them (text for Claude, `structuredContent.items`
+  for pages); `restore_cleared_mail` moves the email back to the Inbox, by
+  Outlook id or, once Gmail sync has re-id'd it, by Message-ID.
+- Restored emails are remembered in `%LOCALAPPDATA%\Omni\sweep-kept.json` and
+  never swept again. Gmail empties Trash after 30 days, after which an item
+  shows as gone.
+- The "Cleared Mail" artifact (claude.ai/artifact/BKCD6MEsE6unBm6PKGjA4v)
+  is the page over these two tools.
+
 **Graph route (below).** Needs an Entra app and, at Recordati, admin consent.
 Switch with `MCP_BACKEND=graph` once `MICROSOFT_*` is set.
 
