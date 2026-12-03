@@ -78,7 +78,7 @@ export const MAILHUB_TOOLS = [
       properties: {
         mailbox: { type: "string" },
         sender: { type: "string", description: "An address, or @domain for everything from that domain." },
-        action: { type: "string", enum: ["clear", "summarize", "none"] },
+        action: { type: "string", enum: ["clear", "summarize", "none", "ignore"], description: '"ignore" stops suggestions for this sender.' },
       },
       required: ["mailbox", "sender", "action"],
     },
@@ -108,6 +108,50 @@ export async function summarizeEmail(subject: string, from: string, text: string
   const out = res.content.flatMap((b) => (b.type === "text" ? [b.text] : [])).join("\n").trim();
   if (!out) throw new Error("empty summary");
   return out.slice(0, 3000);
+}
+
+/** One sentence with the facts an account alert carries (amounts, limits, merchants, dates), for the Capital One list. */
+export async function summarizeAlert(subject: string, from: string, text: string): Promise<string> {
+  const res = await anthropic().messages.create({
+    model: MAIL_MODEL,
+    max_tokens: 600,
+    output_config: { effort: "low" },
+    system:
+      "You turn one account or bank alert email into a single plain sentence with the facts it actually gives: what happened, amounts, old and new limits, merchant names, card or account (last 4 digits if shown), and dates. Example: 'Venture card credit limit raised from $12,000 to $18,500.' or '$84.12 credit from TRIVAGODEALS posted to Venture ...1234 on Jun 19.' If it is an offer or ad, say what is offered and by when in one sentence. No preamble.",
+    messages: [{ role: "user", content: `From: ${from}\nSubject: ${subject}\n\n${text.slice(0, 8000)}` }],
+  });
+  if (res.stop_reason === "refusal") throw new Error("alert summary refused");
+  const out = res.content.flatMap((b) => (b.type === "text" ? [b.text] : [])).join(" ").trim();
+  if (!out) throw new Error("empty alert summary");
+  return out.replace(/\s+/g, " ").slice(0, 400);
+}
+
+const JOB_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["area", "pay", "where", "company"],
+  properties: {
+    area: { type: "string" },
+    pay: { type: "string" },
+    where: { type: "string" },
+    company: { type: "string" },
+  },
+};
+
+/** Disease area, pay, location and what the company does, from a LinkedIn job page's text. */
+export async function enrichJob(title: string, detail: string, page: string): Promise<{ area: string; pay: string; where: string; company: string }> {
+  const res = await anthropic().messages.create({
+    model: MAIL_MODEL,
+    max_tokens: 1200,
+    output_config: { effort: "low", format: { type: "json_schema", schema: JOB_SCHEMA } },
+    system:
+      "You read a LinkedIn job posting's page text for a medical affairs leader deciding whether to open it. Fill: area: the therapeutic or disease area and specific diseases or products named (e.g. 'Neuroscience: epilepsy, Dravet syndrome'), or 'Not stated'. pay: the salary or range exactly as posted with the period (e.g. '$268K-$402K / year'), or ''. where: city/state or region and whether remote, hybrid or on-site, plus travel percentage if stated. company: one short sentence on what the company is and does (size or stage if stated). Use only what the text says.",
+    messages: [{ role: "user", content: `Job: ${title}\nListed as: ${detail}\n\nPage text:\n${page.slice(0, 14000)}` }],
+  });
+  if (res.stop_reason === "refusal") throw new Error("job enrich refused");
+  const out = res.content.flatMap((b) => (b.type === "text" ? [b.text] : [])).join("");
+  const j = JSON.parse(out) as { area: string; pay: string; where: string; company: string };
+  return { area: j.area || "", pay: j.pay || "", where: j.where || "", company: j.company || "" };
 }
 
 const PAYMENT_SCHEMA = {
@@ -303,6 +347,9 @@ interface SenderRow {
   sender: string;
   name: string;
   emails_30d: number;
+  deleted_30d: number;
+  unread_30d: number;
+  suggestion_dismissed: boolean;
   last_received: string | null;
   last_subject: string;
   unsub_kind: string;
@@ -321,7 +368,7 @@ async function listSenders(userId: string, args: Args): Promise<Result> {
   const admin = createAdminClient();
   let q = admin
     .from("mail_senders")
-    .select("mailbox,sender,name,emails_30d,last_received,last_subject,unsub_kind,unsub_url,unsub_mailto,unsub_status,unsub_note,unsub_at")
+    .select("mailbox,sender,name,emails_30d,deleted_30d,unread_30d,suggestion_dismissed,last_received,last_subject,unsub_kind,unsub_url,unsub_mailto,unsub_status,unsub_note,unsub_at")
     .eq("user_id", userId)
     .gt("emails_30d", 0)
     .order("emails_30d", { ascending: false })
@@ -344,7 +391,27 @@ async function listSenders(userId: string, args: Args): Promise<Result> {
     })
     .map((r) => {
       const domain = "@" + r.sender.split("@")[1];
+      const rule = ruleOf.get(`${r.mailbox}|${r.sender}`) || ruleOf.get(`${r.mailbox}|${domain}`) || null;
+      // Suggest from what the user already does: mostly deleted -> clear it;
+      // a newsletter mostly left unread -> summarize it. Never colleagues
+      // (same domain as the mailbox), never once waved off or already handled.
+      let suggest: "clear" | "summarize" | null = null;
+      let why = "";
+      const colleague = domain === "@" + r.mailbox.split("@")[1];
+      if (!rule && !r.suggestion_dismissed && r.unsub_status !== "done" && !colleague && r.sender !== r.mailbox) {
+        if (r.emails_30d >= 3 && r.deleted_30d / r.emails_30d >= 0.8) {
+          suggest = "clear";
+          why = `You deleted ${r.deleted_30d} of ${r.emails_30d} this month.`;
+        } else if (r.unsub_kind !== "none" && r.emails_30d >= 4 && r.unread_30d / r.emails_30d >= 0.7) {
+          suggest = "summarize";
+          why = `${r.unread_30d} of ${r.emails_30d} this month are unread.`;
+        }
+      }
       return {
+        suggest,
+        suggest_reason: why,
+        deleted: r.deleted_30d,
+        unread: r.unread_30d,
         mailbox: r.mailbox,
         sender: r.sender,
         name: r.name,
@@ -356,7 +423,7 @@ async function listSenders(userId: string, args: Args): Promise<Result> {
         unsubscribe: r.unsub_status || null,
         unsubscribe_note: r.unsub_note,
         unsubscribe_link: r.unsub_status === "needs_you" ? r.unsub_url : "",
-        rule: ruleOf.get(`${r.mailbox}|${r.sender}`) || ruleOf.get(`${r.mailbox}|${domain}`) || null,
+        rule,
       };
     });
   const mailboxes = [...new Set(senders.map((s) => s.mailbox))];
@@ -367,6 +434,7 @@ async function listSenders(userId: string, args: Args): Promise<Result> {
       const bits = [
         `${s.emails} email${s.emails === 1 ? "" : "s"}`,
         s.rule ? `rule: ${s.rule}` : "",
+        s.suggest ? `SUGGEST ${s.suggest.toUpperCase()}: ${s.suggest_reason}` : "",
         s.unsubscribe ? `unsubscribe: ${s.unsubscribe}` : s.can_unsubscribe ? `can unsubscribe (${s.unsubscribe_by})` : "",
       ].filter(Boolean);
       lines.push(`- ${s.name ? `${s.name} <${s.sender}>` : s.sender}  (${bits.join("; ")})  latest: ${s.last_subject}`);
@@ -441,8 +509,12 @@ async function setMailRule(userId: string, args: Args): Promise<Result> {
   const action = str(args, "action");
   if (!mailbox) throw new ToolError("mailbox is required");
   if (!okSender(sender)) throw new ToolError("sender must be an email address or @domain");
-  if (!["clear", "summarize", "none"].includes(action || "")) throw new ToolError('action must be "clear", "summarize" or "none"');
+  if (!["clear", "summarize", "none", "ignore"].includes(action || "")) throw new ToolError('action must be "clear", "summarize", "none" or "ignore"');
   const admin = createAdminClient();
+  if (action === "ignore") {
+    await admin.from("mail_senders").update({ suggestion_dismissed: true }).eq("user_id", userId).eq("mailbox", mailbox).eq("sender", sender);
+    return { content: [{ type: "text", text: `Won't suggest anything for ${sender} again.` }], structuredContent: { mailbox, sender, rule: null, ignored: true } };
+  }
   if (action === "none") {
     await admin.from("mail_rules").delete().eq("user_id", userId).eq("mailbox", mailbox).eq("sender", sender);
     return { content: [{ type: "text", text: `Removed the rule for ${sender} in ${mailbox}. Their email stays in the Inbox from now on.` }], structuredContent: { mailbox, sender, rule: null } };

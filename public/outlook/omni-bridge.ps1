@@ -614,8 +614,8 @@ function Body-Text($m) {
 }
 
 # Omni summarizes with Claude; the bridge authenticates with its own token.
-function Get-Summary($m) {
-  $body = @{ subject = [string]$m.Subject; from = [string]$m.SenderName; text = (Body-Text $m) } | ConvertTo-Json -Compress
+function Get-Summary($m, [string]$Mode = '') {
+  $body = @{ subject = [string]$m.Subject; from = [string]$m.SenderName; text = (Body-Text $m); mode = $Mode } | ConvertTo-Json -Compress
   $r = Invoke-RestMethod -Method Post -Uri ($Site.TrimEnd('/') + '/api/mcp/bridge/summarize') -Headers @{ Authorization = "Bearer $($script:cfg.token)" } `
     -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($body)) -TimeoutSec 90 -UseBasicParsing
   if (-not $r.summary) { throw 'no summary came back' }
@@ -647,6 +647,35 @@ function Unsub-Info($m) {
   return @{ kind = 'none'; url = ''; mailto = '' }
 }
 
+# LinkedIn jobs: open each new job's page from this PC (LinkedIn serves the
+# public page to a home connection) and have Omni pull out the disease area,
+# pay, location and company. Up to 10 per sweep.
+function Invoke-JobEnrich {
+  $todo = @((Invoke-Rpc 'mcp_bridge_jobs_todo' @{ p_token = $script:cfg.token; p_limit = 10 }) | ForEach-Object { $_ })
+  $done = 0
+  foreach ($j in $todo) {
+    if (-not $j -or -not $j.url) { continue }
+    $text = ''
+    try {
+      $page = (Invoke-WebRequest -Uri ([string]$j.url) -UseBasicParsing -TimeoutSec 20 -UserAgent 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36').Content
+      $parts = @()
+      foreach ($rx in '(?s)<div[^>]*show-more-less-html__markup[^>]*>(.*?)</div>', '(?s)<ul[^>]*description__job-criteria-list[^>]*>(.*?)</ul>', '(?s)<span[^>]*topcard__flavor--bullet[^>]*>(.*?)</span>', '(?s)<div[^>]*compensation[^>]*>(.*?)</div>') {
+        foreach ($mm in [regex]::Matches($page, $rx)) { $parts += $mm.Groups[1].Value }
+      }
+      if (-not $parts.Count) { $parts = @([regex]::Replace($page, '(?s)<script.*?</script>|<style.*?</style>', '')) }
+      $text = [System.Net.WebUtility]::HtmlDecode(([regex]::Replace(($parts -join "`n"), '<[^>]+>', ' '))) -replace '[ \t]+', ' ' -replace '(\s*\n\s*)+', "`n"
+      if ($text.Length -gt 14000) { $text = $text.Substring(0, 14000) }
+    } catch { }
+    try {
+      $body = @{ id = [string]$j.id; text = $text } | ConvertTo-Json -Compress
+      $null = Invoke-RestMethod -Method Post -Uri ($Site.TrimEnd('/') + '/api/mcp/bridge/enrich-job') -Headers @{ Authorization = "Bearer $($script:cfg.token)" } `
+        -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($body)) -TimeoutSec 60 -UseBasicParsing
+      $done++
+    } catch { Write-Log "jobs: enrich failed: $($_.Exception.Message)"; break }
+    Start-Sleep -Seconds 2
+  }
+  if ($done) { Write-Log "jobs: $done enriched" }
+}
 # Daily: who emailed each mailbox in the last 30 days (Inbox and Trash), how
 # often, and how to unsubscribe from each.
 function Invoke-SenderScan {
@@ -666,8 +695,9 @@ function Invoke-SenderScan {
           if (-not $s -or $s -notmatch '@' -or $s -eq $mb) { continue }
           $s = $s.ToLower()
           $t = [datetime]$m.ReceivedTime
-          if (-not $by.ContainsKey($s)) { $by[$s] = @{ count = 0; newest = $m; at = $t } }
+          if (-not $by.ContainsKey($s)) { $by[$s] = @{ count = 0; deleted = 0; unread = 0; newest = $m; at = $t } }
           $e = $by[$s]; $e.count++
+          if ($kind -eq 3) { $e.deleted++ } elseif ($m.UnRead) { $e.unread++ }
           if ($t -gt $e.at) { $e.at = $t; $e.newest = $m }
         }
       }
@@ -675,7 +705,7 @@ function Invoke-SenderScan {
       foreach ($k in $by.Keys) {
         $e = $by[$k]
         $u = Unsub-Info $e.newest
-        $rows += @{ sender = $k; name = [string]$e.newest.SenderName; count = $e.count; last_received = To-Utc $e.at
+        $rows += @{ sender = $k; name = [string]$e.newest.SenderName; count = $e.count; deleted = $e.deleted; unread = $e.unread; last_received = To-Utc $e.at
                     subject = (Clean-Line ([string]$e.newest.Subject)); kind = $u.kind; url = $u.url; mailto = $u.mailto }
       }
       $null = Invoke-Rpc 'mcp_bridge_senders' @{ p_token = $script:cfg.token; p_mailbox = $mb; p_rows = $rows }
@@ -1096,6 +1126,11 @@ function Invoke-Sweep {
       $m = $pair[0]; $mid = $pair[1]
       try {
         $items = @(Parse-Alert $src.source $m)
+        if ($src.source -eq 'capitalone') {
+          # Each alert its own row, with what it actually says ("limit raised from $X to $Y").
+          try { $facts = Get-Summary $m 'alert' } catch { Write-Log "sweep: alert summary failed, left in Inbox: $($_.Exception.Message)"; continue }
+          foreach ($it in $items) { $it.item_key = 'msg:' + $(if ($mid) { $mid } else { $m.EntryID }); $it.detail = $facts }
+        }
         $received = To-Utc $m.ReceivedTime
         $inTrash = $m.Move($trash)
         $moved++
@@ -1125,9 +1160,9 @@ function Invoke-Sweep {
       $found = @()
       # Summaries cost a Claude call each and are for what's arriving now, not a
       # sender's whole archive (a YLE rule once reached back to 2021): summarize
-      # only the last 30 days. Clear rules take everything from the sender.
+      # only unread mail from the last 30 days. Clear rules take everything from the sender.
       $ritems = $rinbox.Items
-      if ($rule.action -eq 'summarize') { $ritems = $ritems.Restrict("[ReceivedTime] >= '" + (Jet-Date ((Get-Date).AddDays(-30))) + "'") }
+      if ($rule.action -eq 'summarize') { $ritems = $ritems.Restrict("[ReceivedTime] >= '" + (Jet-Date ((Get-Date).AddDays(-30))) + "' AND [UnRead] = True") }   # unread ones only: read mail stays where it is
       foreach ($m in $ritems.Restrict('@SQL=' + (Sender-Filter ([string]$rule.sender)))) {
         $mid = ''
         try { $mid = [string]$m.PropertyAccessor.GetProperty($MSGID) } catch { }
@@ -1172,6 +1207,7 @@ while ($true) {
     $script:lastSweep = Get-Date
     try { Invoke-Sweep } catch { Write-Log "sweep failed: $($_.Exception.Message)"; $script:ol = $null }
     try { Invoke-PaymentCheck } catch { Write-Log "payment check failed: $($_.Exception.Message)" }
+    try { Invoke-JobEnrich } catch { Write-Log "job enrich failed: $($_.Exception.Message)" }
     # Travel: whenever new airline/agency email arrived since the last pass, and at least daily.
     $lastTravel = [datetime]::MinValue
     try { if (Test-Path $TravelStamp) { $lastTravel = [datetime]::Parse((Get-Content $TravelStamp -Raw).Trim()) } } catch { }
