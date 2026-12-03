@@ -624,10 +624,10 @@ function Get-Summary($m) {
 
 # How to unsubscribe from the sender of $m: the List-Unsubscribe header first
 # (RFC 8058 one-click, a link, or a mailto), else an unsubscribe link in the body.
-$HEADERS = 'http://schemas.microsoft.com/mapi/proptag/0x007D001F'
+$PR_TRANSPORT_HEADERS = 'http://schemas.microsoft.com/mapi/proptag/0x007D001F'
 function Unsub-Info($m) {
   $h = ''
-  try { $h = [string]$m.PropertyAccessor.GetProperty($HEADERS) } catch { }
+  try { $h = [string]$m.PropertyAccessor.GetProperty($PR_TRANSPORT_HEADERS) } catch { }
   $lu = [regex]::Match($h, '(?im)^List-Unsubscribe:\s*(.+(?:\r?\n[ \t].+)*)').Groups[1].Value -replace '\s+', ' '
   $url = ([regex]::Matches($lu, '<(https://[^>]+)>') | Select-Object -First 1 | ForEach-Object { $_.Groups[1].Value })
   $mailto = ([regex]::Matches($lu, '<(mailto:[^>]+)>') | Select-Object -First 1 | ForEach-Object { $_.Groups[1].Value })
@@ -912,8 +912,9 @@ function Invoke-Sweep {
     }
   }
   # The user's own rules: clear (record the subject) or summarize, any mailbox.
+  # (PS 5.1's Invoke-RestMethod returns a JSON array as one object: unroll it.)
   $rules = @()
-  try { $rules = @(Invoke-Rpc 'mcp_bridge_rules' @{ p_token = $script:cfg.token }) } catch { Write-Log "sweep: rules unavailable: $($_.Exception.Message)" }
+  try { $rules = @((Invoke-Rpc 'mcp_bridge_rules' @{ p_token = $script:cfg.token }) | ForEach-Object { $_ }) } catch { Write-Log "sweep: rules unavailable: $($_.Exception.Message)" }
   foreach ($rule in $rules) {
     if ($moved -ge $SWEEP_MAX_EMAILS) { break }
     try {
