@@ -1123,7 +1123,12 @@ function Invoke-Sweep {
       $rinbox = $rstore.GetDefaultFolder(6)
       $rtrash = $rstore.GetDefaultFolder(3)
       $found = @()
-      foreach ($m in $rinbox.Items.Restrict('@SQL=' + (Sender-Filter ([string]$rule.sender)))) {
+      # Summaries cost a Claude call each and are for what's arriving now, not a
+      # sender's whole archive (a YLE rule once reached back to 2021): summarize
+      # only the last 30 days. Clear rules take everything from the sender.
+      $ritems = $rinbox.Items
+      if ($rule.action -eq 'summarize') { $ritems = $ritems.Restrict("[ReceivedTime] >= '" + (Jet-Date ((Get-Date).AddDays(-30))) + "'") }
+      foreach ($m in $ritems.Restrict('@SQL=' + (Sender-Filter ([string]$rule.sender)))) {
         $mid = ''
         try { $mid = [string]$m.PropertyAccessor.GetProperty($MSGID) } catch { }
         if ($mid -and $kept.ContainsKey($mid)) { continue }

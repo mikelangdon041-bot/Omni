@@ -55,6 +55,32 @@ At most 30 emails per run; a full run comes back after a minute.
 - The "Cleared Mail" artifact (claude.ai/artifact/BKCD6MEsE6unBm6PKGjA4v)
   is the page over these two tools.
 
+### Mail hub, brief checks and travel (PC route only)
+
+All of it runs in the bridge across every Outlook account on the PC, with
+Claude calls on the server (`src/lib/mcp/mailhub.ts`, `travel.ts`; bridge-token
+endpoints under `src/app/api/mcp/bridge/`). Migrations 0046-0048.
+
+- **Senders** (`list_senders`): daily scan of Inbox + Trash, 30 days, with how
+  to unsubscribe (RFC 8058 one-click, List-Unsubscribe link or mailto, else a
+  body link). `unsubscribe_sender` does one-click POSTs, mailto emails (sent
+  from the PC) or has Claude read the page and submit "unsubscribe from all"
+  (public https only; sign-in/CAPTCHA pages come back `needs_you`).
+- **Rules** (`set_mail_rule`): clear or summarize a sender in any mailbox.
+  Summaries only for mail from the last 30 days (a rule once walked a sender's
+  archive back to 2021). Items land in `list_cleared_mail` as `cleared` /
+  `summary`, restorable like the alert emails.
+- **Brief checks** (`mail_checks`): payment problems (phrase prefilter on
+  subject + top of email, confirmed by Claude), emails sent 3-21 days ago with
+  no answer (daily), new LinkedIn jobs. Stored in `mail_flags`; instant reads.
+- **Travel** (`list_trips`, `apply_travel_fixes`): on new airline/Egencia email
+  and daily, Claude rebuilds the booked flights from 60 days of travel email
+  plus the calendar's flight events; missing flights are added, stale or
+  duplicate events wait for approval until `automatic: true`.
+- Heavy passes (scan, waiting check, travel) never run weekdays 7:30-8:15.
+- Amazon reorders are NOT built: since 2026 Amazon's order, shipping and
+  delivery emails carry no product names or ids ("5 items: Grocery").
+
 **Graph route (below).** Needs an Entra app and, at Recordati, admin consent.
 Switch with `MCP_BACKEND=graph` once `MICROSOFT_*` is set.
 
