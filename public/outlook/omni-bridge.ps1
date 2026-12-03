@@ -684,6 +684,107 @@ function Invoke-SenderScan {
   }
 }
 
+# For the morning brief, found in the background across every mailbox and
+# kept in mail_flags, so the brief's mail_checks call answers at once:
+# payment problems (each candidate confirmed by Claude through Omni, since
+# offers' fine print says "past due" too) and emails no one has answered.
+$PAYMENT_PHRASES = @('payment failed', 'payment was declined', 'card was declined', 'payment declined', 'was declined',
+  'unable to process your payment', 'could not process your payment', 'payment could not be processed', 'past due',
+  'overdue', 'missed payment', 'payment was returned', 'returned payment', 'insufficient funds',
+  'autopay failed', 'automatic payment failed', 'autopay was unsuccessful', 'payment unsuccessful', 'payment was unsuccessful',
+  'update your payment method', 'payment method was declined', 'failed payment')
+
+function Test-PaymentProblem($m) {
+  $body = @{ subject = [string]$m.Subject; from = [string]$m.SenderName; text = ((Body-Text $m) -replace '^(.{0,4000}).*$', '$1') } | ConvertTo-Json -Compress
+  return Invoke-RestMethod -Method Post -Uri ($Site.TrimEnd('/') + '/api/mcp/bridge/check-payment') -Headers @{ Authorization = "Bearer $($script:cfg.token)" } `
+    -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($body)) -TimeoutSec 60 -UseBasicParsing
+}
+
+# Emails that arrived since the last pass. Phrases are looked for in the
+# subject and the top of the email only: legal footers are where offers say
+# "past due".
+function Invoke-PaymentCheck {
+  $since = (Get-Date).AddDays(-3)
+  try { if (Test-Path $PaymentStamp) { $since = [datetime]::Parse((Get-Content $PaymentStamp -Raw).Trim()).AddMinutes(-30) } } catch { }
+  $started = Get-Date
+  $flags = @()
+  foreach ($mb in (Get-AllMailboxes)) {
+    try {
+      $store = Get-StoreFor $mb
+      foreach ($kind in 6, 3) {
+        $f = $null
+        try { $f = $store.GetDefaultFolder($kind) } catch { continue }
+        foreach ($m in $f.Items.Restrict("[ReceivedTime] >= '" + (Jet-Date $since) + "'")) {
+          if ($m.Class -ne 43) { continue }
+          $top = ([string]$m.Subject + ' ' + ((Body-Text $m) -replace '^(.{0,1500}).*$', '$1')).ToLower() -replace '\s+', ' '
+          if (-not ($PAYMENT_PHRASES | Where-Object { $top.Contains($_) })) { continue }
+          try {
+            $v = Test-PaymentProblem $m
+            if ($v.problem) {
+              $mid = ''
+              try { $mid = [string]$m.PropertyAccessor.GetProperty($MSGID) } catch { }
+              $flags += @{ mailbox = $mb; item_key = $(if ($mid) { $mid } else { $m.EntryID }); title = [string]$m.Subject
+                detail = [string]$v.note; who = [string]$m.SenderName; at = (To-Utc $m.ReceivedTime); entry_id = $m.EntryID }
+            }
+          } catch { Write-Log "payment check: one email not checked: $($_.Exception.Message)"; return }   # retry the window next pass
+        }
+      }
+    } catch { }
+  }
+  if ($flags.Count) {
+    $null = Invoke-Rpc 'mcp_bridge_flags' @{ p_token = $script:cfg.token; p_kind = 'payment'; p_rows = $flags; p_replace = $false }
+    Write-Log "payment check: $($flags.Count) problem(s) flagged"
+  }
+  Set-Content $PaymentStamp ($started.ToString('o')) -Encoding ASCII
+}
+
+# Daily: emails sent 3 to 21 days ago with nothing back from anyone since.
+function Invoke-WaitingCheck {
+  $from = Jet-Date ((Get-Date).AddDays(-21)); $until = Jet-Date ((Get-Date).AddDays(-3))
+  $sw = [Diagnostics.Stopwatch]::StartNew()
+  $rows = @()
+  foreach ($mb in (Get-AllMailboxes)) {
+    if ($script:cfg.sweep_mailbox -and $mb -eq $script:cfg.sweep_mailbox) { continue }   # the alerts mailbox: nothing to chase
+    try {
+      $store = Get-StoreFor $mb
+      $sentF = $store.GetDefaultFolder(5)
+      $sent = $sentF.Items.Restrict("[SentOn] >= '$from' AND [SentOn] <= '$until'")
+      $sent.Sort('[SentOn]', $true)
+      $n = 0
+      $m = $sent.GetFirst()
+      while ($m -and $n -lt 80 -and $sw.Elapsed.TotalSeconds -lt 150) {
+        $n++
+        if ($m.Class -eq 43) {
+          $to = Recipient-Text $m 1
+          $sentAt = [datetime]$m.SentOn
+          $answered = $false
+          try {
+            $table = $m.GetConversation().GetTable()
+            while (-not $table.EndOfTable) {
+              $row = $table.GetNextRow()
+              $x = $null
+              try { $x = $script:ns.GetItemFromID($row.Item('EntryID')) } catch { continue }
+              if ($x.Class -ne 43 -or $x.Parent.EntryID -eq $sentF.EntryID) { continue }
+              $got = $null
+              try { $got = [datetime]$x.ReceivedTime } catch { continue }
+              if ($got -gt $sentAt -and (Smtp-Of $x) -ne $mb) { $answered = $true; break }
+            }
+          } catch { }
+          if (-not $answered -and $to) {
+            $mid = ''
+            try { $mid = [string]$m.PropertyAccessor.GetProperty($MSGID) } catch { }
+            $rows += @{ mailbox = $mb; item_key = $(if ($mid) { $mid } else { $m.EntryID }); title = [string]$m.Subject
+              detail = "$([int]((Get-Date) - $sentAt).TotalDays) days"; who = $to; at = (To-Utc $sentAt); entry_id = $m.EntryID }
+          }
+        }
+        $m = $sent.GetNext()
+      }
+    } catch { Write-Log "waiting check failed for one mailbox: $($_.Exception.Message)" }
+  }
+  $null = Invoke-Rpc 'mcp_bridge_flags' @{ p_token = $script:cfg.token; p_kind = 'waiting'; p_rows = $rows; p_replace = $true }
+  Write-Log "waiting check: $($rows.Count) unanswered"
+}
+
 # Unsubscribe by email: Omni checked $a.to against the sender's own
 # List-Unsubscribe mailto before asking. Sends at once, from that mailbox.
 function Tool-SendUnsubMail($a) {
@@ -854,6 +955,7 @@ function Stay-AwakeInMorning {
 $SweepPending = Join-Path $Dir 'sweep-pending.json'
 $SWEEP_EVERY_MIN = 15
 $ScanStamp = Join-Path $Dir 'scan-last.txt'
+$PaymentStamp = Join-Path $Dir 'payment-last.txt'
 $SWEEP_MAX_EMAILS = 30   # per run, so a backlog never blocks Claude's calls for long
 $script:lastSweep = [datetime]::MinValue
 
@@ -965,12 +1067,14 @@ while ($true) {
   if (((Get-Date) - $script:lastSweep).TotalMinutes -ge $SWEEP_EVERY_MIN) {
     $script:lastSweep = Get-Date
     try { Invoke-Sweep } catch { Write-Log "sweep failed: $($_.Exception.Message)"; $script:ol = $null }
+    try { Invoke-PaymentCheck } catch { Write-Log "payment check failed: $($_.Exception.Message)" }
     # Once a day: the sender scan behind the Unsubscribe / Delete / Summarize buttons.
     $lastScan = [datetime]::MinValue
     try { if (Test-Path $ScanStamp) { $lastScan = [datetime]::Parse((Get-Content $ScanStamp -Raw).Trim()) } } catch { }
     if (((Get-Date) - $lastScan).TotalHours -ge 24) {
       Set-Content $ScanStamp (Get-Date -Format o) -Encoding ASCII
       try { Get-Outlook; Invoke-SenderScan } catch { Write-Log "scan failed: $($_.Exception.Message)"; $script:ol = $null }
+      try { Invoke-WaitingCheck } catch { Write-Log "waiting check failed: $($_.Exception.Message)" }
     }
   }
   try {

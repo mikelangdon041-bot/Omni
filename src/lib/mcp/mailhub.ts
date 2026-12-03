@@ -55,6 +55,20 @@ export const MAILHUB_TOOLS = [
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   },
   {
+    name: "mail_checks",
+    title: "Mail checks for the brief",
+    description:
+      "For the morning brief, across all the user's mailboxes: payment problems (an autopay that failed, a declined card, an overdue bill; already confirmed, offers excluded), emails the user sent 3-21 days ago that no one has answered, and LinkedIn jobs first seen since a given time. Answers instantly from the PC's background checks.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        payment_days: { type: "number", description: "Payment problems from the last N days. Default 3." },
+        jobs_since: { type: "string", description: "ISO date/time: new LinkedIn jobs first seen since then. Default 24 hours ago." },
+      },
+    },
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  },
+  {
     name: "set_mail_rule",
     title: "Clear or summarize a sender",
     description:
@@ -94,6 +108,33 @@ export async function summarizeEmail(subject: string, from: string, text: string
   const out = res.content.flatMap((b) => (b.type === "text" ? [b.text] : [])).join("\n").trim();
   if (!out) throw new Error("empty summary");
   return out.slice(0, 3000);
+}
+
+const PAYMENT_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["problem", "note"],
+  properties: { problem: { type: "boolean" }, note: { type: "string" } },
+};
+
+/**
+ * Is this email telling the user that a payment THEY owe failed, was declined,
+ * was returned, or is overdue? Marketing, offers, statements that are simply
+ * ready, receipts and confirmations are not.
+ */
+export async function checkPaymentEmail(subject: string, from: string, text: string): Promise<{ problem: boolean; note: string }> {
+  const res = await anthropic().messages.create({
+    model: MAIL_MODEL,
+    max_tokens: 1000,
+    output_config: { effort: "low", format: { type: "json_schema", schema: PAYMENT_SCHEMA } },
+    system:
+      "You check one email for a person whose bills are on autopay and who never reads billing email. problem is true only if the email says a payment the person owes failed, was declined or returned, a card on file was declined or expired so a payment will fail, or a bill or balance is overdue or past due. Offers, ads, statement-ready notices, receipts, payment confirmations and fine print are not problems. note: one plain sentence naming who and what, with the amount and date if given (for example 'Advocate Health says a $142.10 balance is overdue.'), or '' when problem is false.",
+    messages: [{ role: "user", content: `From: ${from}\nSubject: ${subject}\n\n${text.slice(0, 4000)}` }],
+  });
+  if (res.stop_reason === "refusal") return { problem: false, note: "" };
+  const out = res.content.flatMap((b) => (b.type === "text" ? [b.text] : [])).join("");
+  const j = JSON.parse(out) as { problem: boolean; note: string };
+  return { problem: !!j.problem, note: String(j.note || "").slice(0, 300) };
 }
 
 /** The PC's own token, as on the bridge RPCs: whose bridge is calling. */
@@ -417,9 +458,46 @@ async function setMailRule(userId: string, args: Args): Promise<Result> {
   };
 }
 
+async function mailChecks(userId: string, args: Args): Promise<Result> {
+  const days = args.payment_days === undefined ? 3 : Number(args.payment_days);
+  if (!Number.isFinite(days) || days < 1) throw new ToolError("payment_days must be a positive number");
+  const jobsSinceIn = str(args, "jobs_since");
+  const jobsSince = jobsSinceIn ? new Date(jobsSinceIn) : new Date(Date.now() - 86400_000);
+  if (Number.isNaN(jobsSince.getTime())) throw new ToolError("jobs_since must be an ISO date/time");
+  const admin = createAdminClient();
+  const [pay, wait, jobs, bridge] = await Promise.all([
+    admin.from("mail_flags").select("mailbox,title,detail,who,at").eq("user_id", userId).eq("kind", "payment")
+      .gte("at", new Date(Date.now() - days * 86400_000).toISOString()).order("at", { ascending: false }),
+    admin.from("mail_flags").select("mailbox,title,detail,who,at,created_at").eq("user_id", userId).eq("kind", "waiting").order("at", { ascending: true }),
+    admin.from("mail_sweep_items").select("id,title,detail,extra,url,first_received").eq("user_id", userId).eq("source", "linkedin")
+      .gte("first_seen", jobsSince.toISOString()).order("first_received", { ascending: false }).limit(100),
+    admin.from("outlook_bridges").select("last_seen").eq("user_id", userId).maybeSingle(),
+  ]);
+  const payments = pay.data || [];
+  const waiting = wait.data || [];
+  const newJobs = jobs.data || [];
+  const lines: string[] = [];
+  lines.push(payments.length ? `PAYMENT PROBLEMS (last ${days} days):` : `No payment problems in the last ${days} days.`);
+  for (const p of payments) lines.push(`- ${p.detail || p.title} (${p.who}, ${new Date(p.at).toISOString().slice(0, 10)}, ${p.mailbox})`);
+  lines.push("");
+  lines.push(waiting.length ? `WAITING ON A REPLY (sent 3-21 days ago, no answer yet; checked ${waiting[0].created_at ? new Date(waiting[0].created_at).toISOString().slice(0, 10) : "recently"}):` : "Nothing sent in the last 3 weeks is waiting on a reply.");
+  for (const w of waiting) lines.push(`- ${w.detail} ago to ${w.who}: "${w.title}" (${w.mailbox})`);
+  lines.push("");
+  lines.push(newJobs.length ? `NEW LINKEDIN JOBS since ${jobsSince.toISOString().slice(0, 16).replace("T", " ")} UTC (${newJobs.length}):` : "No new LinkedIn jobs since then.");
+  for (const j of newJobs) lines.push(`- ${j.title} | ${j.detail}${j.extra ? ` | ${j.extra}` : ""} | ${j.url}`);
+  const seen = bridge.data?.last_seen ? Date.now() - new Date(bridge.data.last_seen).getTime() : Infinity;
+  if (seen > 6 * 3600_000) lines.push("", "Note: the PC hasn't checked in for over 6 hours, so these checks may be out of date.");
+  return {
+    content: [{ type: "text", text: lines.join("\n") }],
+    structuredContent: { payments, waiting, new_jobs: newJobs },
+  };
+}
+
 export async function callMailhubTool(userId: string, name: string, args: Args): Promise<Result> {
   try {
     switch (name) {
+      case "mail_checks":
+        return await mailChecks(userId, args || {});
       case "list_senders":
         return await listSenders(userId, args || {});
       case "unsubscribe_sender":
