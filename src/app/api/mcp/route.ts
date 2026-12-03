@@ -9,6 +9,7 @@ import {
 } from "@/lib/mcp/oauth";
 import { MAILHUB_TOOLS, callMailhubTool, isMailhubTool } from "@/lib/mcp/mailhub";
 import { PC_TOOLS, callPcTool } from "@/lib/mcp/pc";
+import { TRAVEL_TOOLS, callTravelTool, isTravelTool } from "@/lib/mcp/travel";
 import { TOOLS, callTool } from "@/lib/mcp/tools";
 
 export const runtime = "nodejs";
@@ -88,7 +89,7 @@ async function handle(msg: RpcMessage, who: Principal): Promise<object | null> {
       return { jsonrpc: "2.0", id, result: {} };
     case "tools/list":
       // Cleared mail lives on the PC, so only the PC route offers those tools.
-      return { jsonrpc: "2.0", id, result: { tools: who.kind === "pc" ? [...TOOLS, ...PC_TOOLS, ...MAILHUB_TOOLS] : TOOLS } };
+      return { jsonrpc: "2.0", id, result: { tools: who.kind === "pc" ? [...TOOLS, ...PC_TOOLS, ...MAILHUB_TOOLS, ...TRAVEL_TOOLS] : TOOLS } };
     case "tools/call": {
       const name = String(params.name || "");
       const args = (params.arguments as Record<string, unknown>) || {};
@@ -96,7 +97,9 @@ async function handle(msg: RpcMessage, who: Principal): Promise<object | null> {
         who.kind === "pc"
           ? isMailhubTool(name)
             ? await callMailhubTool(who.userId, name, args)
-            : await callPcTool(who.userId, name, args)
+            : isTravelTool(name)
+              ? await callTravelTool(who.userId, name, args)
+              : await callPcTool(who.userId, name, args)
           : await callTool(who.account, name, args);
       return { jsonrpc: "2.0", id, result };
     }

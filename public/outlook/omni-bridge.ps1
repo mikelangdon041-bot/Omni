@@ -785,6 +785,94 @@ function Invoke-WaitingCheck {
   Write-Log "waiting check: $($rows.Count) unanswered"
 }
 
+# Travel: keep the calendar to the flights actually booked. The last 60 days
+# of airline and agency email plus the calendar's flight events go to Omni,
+# where Claude works out what is booked now; the answer says which events to
+# add (now) and remove (once the user has approved clean-up).
+$TRAVEL_FROM = '"urn:schemas:httpmail:fromemail" LIKE ''%delta.com'' OR "urn:schemas:httpmail:fromemail" LIKE ''%egencia.com'' OR "urn:schemas:httpmail:fromemail" LIKE ''%united.com'' OR "urn:schemas:httpmail:fromemail" LIKE ''%aa.com'' OR "urn:schemas:httpmail:fromemail" LIKE ''%alaskaair.com'' OR "urn:schemas:httpmail:fromemail" LIKE ''%southwest.com'' OR "urn:schemas:httpmail:fromemail" LIKE ''%jetblue.com'''
+$FLIGHT_EVENT = '(?i)\bflight\b|air ?lines?\s+\d{2,4}|\b(DL|UA|AA|AS|WN|B6)\s?\d{2,4}\b|departs \d'
+$OMNI_TRAVEL_TAG = 'Kept up to date by Omni from your travel emails.'
+
+function New-TravelEmails([datetime]$Since) {
+  $n = 0
+  foreach ($mb in (Get-AllMailboxes)) {
+    try { $n += (Get-StoreFor $mb).GetDefaultFolder(6).Items.Restrict("[ReceivedTime] >= '" + (Jet-Date $Since) + "'").Restrict('@SQL=' + $TRAVEL_FROM).Count } catch { }
+  }
+  return $n
+}
+
+function Invoke-TravelSync {
+  $emails = @()
+  $since = Jet-Date ((Get-Date).AddDays(-60))
+  foreach ($mb in (Get-AllMailboxes)) {
+    try {
+      $store = Get-StoreFor $mb
+      foreach ($kind in 6, 3) {
+        foreach ($m in $store.GetDefaultFolder($kind).Items.Restrict("[ReceivedTime] >= '$since'").Restrict('@SQL=' + $TRAVEL_FROM)) {
+          if ($m.Class -ne 43 -and ($m.Class -lt 53 -or $m.Class -gt 57)) { continue }
+          if ([string]$m.Subject -match '(?i)upgraded seat|feedback|opinion counts|price has dropped|look forward to|receipts are now available') { continue }
+          $emails += @{ received = (To-Utc $m.ReceivedTime); from = [string]$m.SenderEmailAddress; subject = [string]$m.Subject
+                        text = ((Body-Text $m) -replace '^(.{0,2500}).*$', '$1') }
+        }
+      }
+    } catch { }
+  }
+  $emails = @($emails | Sort-Object { $_.received })
+  if (-not $emails.Count) { Write-Log 'travel: no travel email in 60 days'; return }
+
+  # The work calendar (the default account's): flight-looking events from today.
+  $cal = (Get-Folder 9).Items
+  $cal.Sort('[Start]'); $cal.IncludeRecurrences = $false
+  $events = @()
+  foreach ($e in $cal.Restrict("[Start] >= '" + (Jet-Date (Get-Date).Date) + "' AND [Start] <= '" + (Jet-Date (Get-Date).AddDays(330)) + "'")) {
+    $s = [string]$e.Subject
+    if ("$s $([string]$e.Location)" -notmatch $FLIGHT_EVENT) { continue }
+    if ($s -match '(?i)hotel|hertz|avis|enterprise|national car|residence inn|marriott|hilton|hyatt') { continue }
+    $body = ''
+    try { $body = [string]$e.Body } catch { }
+    $events += @{ id = $e.EntryID; subject = $s; start_utc = ([datetime]$e.StartUTC).ToString('yyyy-MM-ddTHH:mm:ssZ'); end_utc = ([datetime]$e.EndUTC).ToString('yyyy-MM-ddTHH:mm:ssZ')
+                  location = [string]$e.Location; organizer = [string]$e.Organizer; omni = $body.Contains($OMNI_TRAVEL_TAG) }
+  }
+
+  $payload = @{ emails = $emails; events = $events } | ConvertTo-Json -Depth 5 -Compress
+  $plan = Invoke-RestMethod -Method Post -Uri ($Site.TrimEnd('/') + '/api/mcp/bridge/travel-plan') -Headers @{ Authorization = "Bearer $($script:cfg.token)" } `
+    -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($payload)) -TimeoutSec 300 -UseBasicParsing
+
+  $added = 0
+  foreach ($c in @($plan.creates | ForEach-Object { $_ })) {
+    if (-not $c) { continue }
+    try {
+      $appt = (Get-Folder 9).Items.Add(1)
+      $appt.Subject = [string]$c.subject
+      $appt.StartUTC = [datetime]::Parse([string]$c.start_utc, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal)
+      $appt.EndUTC = [datetime]::Parse([string]$c.end_utc, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal)
+      $appt.Location = [string]$c.location
+      $appt.Body = [string]$c.body
+      $appt.BusyStatus = 3
+      $appt.ReminderSet = $true
+      $appt.ReminderMinutesBeforeStart = 180
+      $appt.Save()
+      $added++
+    } catch { Write-Log "travel: couldn't add one flight: $($_.Exception.Message)" }
+  }
+  $removed = (Remove-CalendarEvents @($plan.removes | ForEach-Object { $_ }))
+  Write-Log "travel: $($emails.Count) emails, $($events.Count) flight events; booked $($plan.flights), added $added, removed $removed, waiting for approval $($plan.proposed)"
+}
+
+# Calendar events by id to Deleted Items (Delete on an invite sends no reply).
+function Remove-CalendarEvents($Ids) {
+  $n = 0
+  foreach ($id in $Ids) {
+    if (-not $id) { continue }
+    try { $e = $script:ns.GetItemFromID([string]$id); if ($e.Class -eq 26) { $e.Delete(); $n++ } } catch { }
+  }
+  return $n
+}
+
+function Tool-TravelRemove($a) {
+  return @{ removed = (Remove-CalendarEvents @($a.ids | ForEach-Object { $_ })) }
+}
+
 # Unsubscribe by email: Omni checked $a.to against the sender's own
 # List-Unsubscribe mailto before asking. Sends at once, from that mailbox.
 function Tool-SendUnsubMail($a) {
@@ -901,6 +989,7 @@ function Invoke-Tool([string]$Name, $ToolArgs) {
   switch ($Name) {
     'restore_mail' { return Tool-RestoreMail $ToolArgs }
     'send_unsub_mail' { return Tool-SendUnsubMail $ToolArgs }
+    'travel_remove' { return Tool-TravelRemove $ToolArgs }
     'sweep_preview' { return Tool-SweepPreview $ToolArgs }
     'list_events' { return Tool-ListEvents $ToolArgs }
     'search_mail' { return Tool-SearchMail $ToolArgs }
@@ -950,12 +1039,22 @@ function Stay-AwakeInMorning {
   if ($weekday -and $mins -ge 455 -and $mins -le 510) { [void][OmniBridge.Power]::SetThreadExecutionState(0x00000001) }
 }
 
+# Weekdays 7:30-8:15: the morning brief's calls come first, so the long
+# background passes (sender scan, waiting check, travel) wait until after.
+function Test-BriefWindow {
+  $now = Get-Date
+  if ($now.DayOfWeek -eq 'Saturday' -or $now.DayOfWeek -eq 'Sunday') { return $false }
+  $mins = $now.Hour * 60 + $now.Minute
+  return ($mins -ge 450 -and $mins -le 495)
+}
+
 # Cleared mail: record first-hand what each email said, then move it to Trash.
 # Records that could not be sent wait in sweep-pending.json for the next run.
 $SweepPending = Join-Path $Dir 'sweep-pending.json'
 $SWEEP_EVERY_MIN = 15
 $ScanStamp = Join-Path $Dir 'scan-last.txt'
 $PaymentStamp = Join-Path $Dir 'payment-last.txt'
+$TravelStamp = Join-Path $Dir 'travel-last.txt'
 $SWEEP_MAX_EMAILS = 30   # per run, so a backlog never blocks Claude's calls for long
 $script:lastSweep = [datetime]::MinValue
 
@@ -1068,10 +1167,19 @@ while ($true) {
     $script:lastSweep = Get-Date
     try { Invoke-Sweep } catch { Write-Log "sweep failed: $($_.Exception.Message)"; $script:ol = $null }
     try { Invoke-PaymentCheck } catch { Write-Log "payment check failed: $($_.Exception.Message)" }
+    # Travel: whenever new airline/agency email arrived since the last pass, and at least daily.
+    $lastTravel = [datetime]::MinValue
+    try { if (Test-Path $TravelStamp) { $lastTravel = [datetime]::Parse((Get-Content $TravelStamp -Raw).Trim()) } } catch { }
+    $travelDue = ((Get-Date) - $lastTravel).TotalHours -ge 24
+    if (-not $travelDue) { try { $travelDue = (New-TravelEmails $lastTravel) -gt 0 } catch { } }
+    if ($travelDue -and -not (Test-BriefWindow)) {
+      $stampAt = Get-Date
+      try { Invoke-TravelSync; Set-Content $TravelStamp ($stampAt.ToString('o')) -Encoding ASCII } catch { Write-Log "travel sync failed: $($_.Exception.Message)" }
+    }
     # Once a day: the sender scan behind the Unsubscribe / Delete / Summarize buttons.
     $lastScan = [datetime]::MinValue
     try { if (Test-Path $ScanStamp) { $lastScan = [datetime]::Parse((Get-Content $ScanStamp -Raw).Trim()) } } catch { }
-    if (((Get-Date) - $lastScan).TotalHours -ge 24) {
+    if (((Get-Date) - $lastScan).TotalHours -ge 24 -and -not (Test-BriefWindow)) {
       Set-Content $ScanStamp (Get-Date -Format o) -Encoding ASCII
       try { Get-Outlook; Invoke-SenderScan } catch { Write-Log "scan failed: $($_.Exception.Message)"; $script:ol = $null }
       try { Invoke-WaitingCheck } catch { Write-Log "waiting check failed: $($_.Exception.Message)" }
