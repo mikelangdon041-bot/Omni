@@ -568,14 +568,135 @@ $SWEEP_SOURCES = @(
 )
 $MSGID = 'http://schemas.microsoft.com/mapi/proptag/0x1035001F'
 
-function Get-SweepStore {
-  $want = if ($script:cfg) { [string]$script:cfg.sweep_mailbox } else { '' }
+# Any Outlook account on this PC, by address. '' means the alerts mailbox.
+function Get-AccountFor([string]$Mailbox) {
+  $want = $Mailbox
+  if (-not $want -and $script:cfg) { $want = [string]$script:cfg.sweep_mailbox }
   if (-not $want) { throw 'No mailbox is set up for clearing alerts (sweep_mailbox in bridge.json).' }
   for ($i = 1; $i -le $script:ns.Accounts.Count; $i++) {
     $a = $script:ns.Accounts.Item($i)
-    if ($a.SmtpAddress -eq $want) { return $a.DeliveryStore }
+    if ($a.SmtpAddress -eq $want) { return $a }
   }
   throw "Outlook on this PC has no account $want."
+}
+function Get-StoreFor([string]$Mailbox) { return (Get-AccountFor $Mailbox).DeliveryStore }
+function Get-SweepStore { return Get-StoreFor '' }
+
+# Every account in Outlook: the mailboxes the sender scan covers.
+function Get-AllMailboxes {
+  $out = @()
+  for ($i = 1; $i -le $script:ns.Accounts.Count; $i++) { $out += [string]$script:ns.Accounts.Item($i).SmtpAddress }
+  return $out
+}
+
+# DASL for "from this sender": an address, or '@domain' for the whole domain.
+# Exchange senders carry their SMTP address in PR_SENDER_SMTP_ADDRESS only.
+function Sender-Filter([string]$From) {
+  $s = Dasl-Escape $From.ToLower()
+  $smtp = '"http://schemas.microsoft.com/mapi/proptag/0x5D01001F"'
+  if ($s.StartsWith('@')) {
+    return "(""urn:schemas:httpmail:fromemail"" LIKE '%$s' OR $smtp LIKE '%$s')"
+  }
+  return "(""urn:schemas:httpmail:fromemail"" = '$s' OR $smtp = '$s')"
+}
+
+# The readable text of an email, for summarizing: quoted history and link
+# targets removed, capped.
+function Body-Text($m) {
+  $t = [string]$m.Body
+  $t = [regex]::Replace($t, '<https?://[^>]*>', '')
+  $t = [regex]::Replace($t, '[\u034F\u200B-\u200D\u00AD\uFEFF]', '')
+  $t = [regex]::Replace($t, '[ \t]+', ' ')
+  $t = [regex]::Replace($t, '(\r?\n\s*){3,}', "`n`n")
+  $t = Trim-Quoted $t
+  if ($t.Length -gt 14000) { $t = $t.Substring(0, 14000) }
+  return $t
+}
+
+# Omni summarizes with Claude; the bridge authenticates with its own token.
+function Get-Summary($m) {
+  $body = @{ subject = [string]$m.Subject; from = [string]$m.SenderName; text = (Body-Text $m) } | ConvertTo-Json -Compress
+  $r = Invoke-RestMethod -Method Post -Uri ($Site.TrimEnd('/') + '/api/mcp/bridge/summarize') -Headers @{ Authorization = "Bearer $($script:cfg.token)" } `
+    -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($body)) -TimeoutSec 90 -UseBasicParsing
+  if (-not $r.summary) { throw 'no summary came back' }
+  return [string]$r.summary
+}
+
+# How to unsubscribe from the sender of $m: the List-Unsubscribe header first
+# (RFC 8058 one-click, a link, or a mailto), else an unsubscribe link in the body.
+$HEADERS = 'http://schemas.microsoft.com/mapi/proptag/0x007D001F'
+function Unsub-Info($m) {
+  $h = ''
+  try { $h = [string]$m.PropertyAccessor.GetProperty($HEADERS) } catch { }
+  $lu = [regex]::Match($h, '(?im)^List-Unsubscribe:\s*(.+(?:\r?\n[ \t].+)*)').Groups[1].Value -replace '\s+', ' '
+  $url = ([regex]::Matches($lu, '<(https://[^>]+)>') | Select-Object -First 1 | ForEach-Object { $_.Groups[1].Value })
+  $mailto = ([regex]::Matches($lu, '<(mailto:[^>]+)>') | Select-Object -First 1 | ForEach-Object { $_.Groups[1].Value })
+  $oneClick = $h -match '(?im)^List-Unsubscribe-Post:\s*List-Unsubscribe=One-Click'
+  if ($url -and $oneClick) { return @{ kind = 'one-click'; url = $url; mailto = [string]$mailto } }
+  if ($url) { return @{ kind = 'link'; url = $url; mailto = [string]$mailto } }
+  if ($mailto) { return @{ kind = 'mailto'; url = ''; mailto = $mailto } }
+  $html = ''
+  try { $html = [string]$m.HTMLBody } catch { }
+  foreach ($a in [regex]::Matches($html, '(?is)<a\b[^>]*href\s*=\s*["''](https://[^"'']+)["''][^>]*>(.{0,300}?)</a>')) {
+    $href = [System.Net.WebUtility]::HtmlDecode($a.Groups[1].Value)
+    $text = [regex]::Replace($a.Groups[2].Value, '<[^>]+>', ' ')
+    if ($text -match '(?i)unsubscribe|opt[\s-]?out|email preferences|manage (your )?(email|subscription|preferences)' -or $href -match '(?i)unsubscribe|optout|opt-out') {
+      return @{ kind = 'link'; url = $href; mailto = '' }
+    }
+  }
+  return @{ kind = 'none'; url = ''; mailto = '' }
+}
+
+# Daily: who emailed each mailbox in the last 30 days (Inbox and Trash), how
+# often, and how to unsubscribe from each.
+function Invoke-SenderScan {
+  $since = Jet-Date ((Get-Date).AddDays(-30))
+  foreach ($mb in (Get-AllMailboxes)) {
+    try {
+      $store = Get-StoreFor $mb
+      $by = @{}
+      foreach ($kind in 6, 3) {
+        $f = $null
+        try { $f = $store.GetDefaultFolder($kind) } catch { continue }
+        $items = $f.Items.Restrict("[ReceivedTime] >= '$since'")
+        foreach ($m in $items) {
+          if ($m.Class -ne 43) { continue }
+          $s = ''
+          try { $s = [string](Smtp-Of $m) } catch { }
+          if (-not $s -or $s -notmatch '@' -or $s -eq $mb) { continue }
+          $s = $s.ToLower()
+          $t = [datetime]$m.ReceivedTime
+          if (-not $by.ContainsKey($s)) { $by[$s] = @{ count = 0; newest = $m; at = $t } }
+          $e = $by[$s]; $e.count++
+          if ($t -gt $e.at) { $e.at = $t; $e.newest = $m }
+        }
+      }
+      $rows = @()
+      foreach ($k in $by.Keys) {
+        $e = $by[$k]
+        $u = Unsub-Info $e.newest
+        $rows += @{ sender = $k; name = [string]$e.newest.SenderName; count = $e.count; last_received = To-Utc $e.at
+                    subject = (Clean-Line ([string]$e.newest.Subject)); kind = $u.kind; url = $u.url; mailto = $u.mailto }
+      }
+      $null = Invoke-Rpc 'mcp_bridge_senders' @{ p_token = $script:cfg.token; p_mailbox = $mb; p_rows = $rows }
+      Write-Log "scan: $mb, $($rows.Count) senders"
+    } catch { Write-Log "scan failed for one mailbox: $($_.Exception.Message)" }
+  }
+}
+
+# Unsubscribe by email: Omni checked $a.to against the sender's own
+# List-Unsubscribe mailto before asking. Sends at once, from that mailbox.
+function Tool-SendUnsubMail($a) {
+  $to = [string]$a.to
+  if ($to -notmatch '^[^@\s]+@[^@\s]+$') { throw 'Not an email address.' }
+  $acct = Get-AccountFor ([string]$a.mailbox)
+  $mail = $script:ol.CreateItem(0)
+  [void][System.__ComObject].InvokeMember('SendUsingAccount', [Reflection.BindingFlags]::SetProperty, $null, $mail, @($acct))
+  $mail.To = $to
+  $mail.Subject = if ($a.subject) { [string]$a.subject } else { 'unsubscribe' }
+  $mail.Body = if ($a.body) { [string]$a.body } else { 'unsubscribe' }
+  $mail.Send()
+  return @{ sent = $true }
 }
 
 function Clean-Line([string]$s) { return ($s -replace '[\u034F\u200B-\u200D\u00AD\uFEFF]', '' -replace '\s+', ' ').Trim() }
@@ -636,7 +757,7 @@ function Tool-SweepPreview($a) {
 }
 
 function Tool-RestoreMail($a) {
-  $store = Get-SweepStore
+  $store = Get-StoreFor ([string]$a.mailbox)
   $inbox = $store.GetDefaultFolder(6)
   $trash = $store.GetDefaultFolder(3)
   $m = $null
@@ -652,7 +773,7 @@ function Tool-RestoreMail($a) {
     if ($inbox.Items.Restrict($q).Count) { return @{ restored = $true; already = $true } }
     $m = $trash.Items.Restrict($q).GetFirst()
   }
-  if (-not $m) { throw 'That email is no longer in Trash. Gmail empties Trash after 30 days.' }
+  if (-not $m) { throw 'That email is no longer in Trash or Deleted Items; it was emptied after 30 days.' }
   $mid = [string]$a.message_id
   if (-not $mid) { try { $mid = [string]$m.PropertyAccessor.GetProperty($MSGID) } catch { } }
   Add-Kept $mid
@@ -678,6 +799,7 @@ function Invoke-Tool([string]$Name, $ToolArgs) {
   Get-Outlook
   switch ($Name) {
     'restore_mail' { return Tool-RestoreMail $ToolArgs }
+    'send_unsub_mail' { return Tool-SendUnsubMail $ToolArgs }
     'sweep_preview' { return Tool-SweepPreview $ToolArgs }
     'list_events' { return Tool-ListEvents $ToolArgs }
     'search_mail' { return Tool-SearchMail $ToolArgs }
@@ -731,6 +853,7 @@ function Stay-AwakeInMorning {
 # Records that could not be sent wait in sweep-pending.json for the next run.
 $SweepPending = Join-Path $Dir 'sweep-pending.json'
 $SWEEP_EVERY_MIN = 15
+$ScanStamp = Join-Path $Dir 'scan-last.txt'
 $SWEEP_MAX_EMAILS = 30   # per run, so a backlog never blocks Claude's calls for long
 $script:lastSweep = [datetime]::MinValue
 
@@ -788,6 +911,45 @@ function Invoke-Sweep {
       } catch { Write-Log "sweep: skipped one $($src.source) email: $($_.Exception.Message)" }
     }
   }
+  # The user's own rules: clear (record the subject) or summarize, any mailbox.
+  $rules = @()
+  try { $rules = @(Invoke-Rpc 'mcp_bridge_rules' @{ p_token = $script:cfg.token }) } catch { Write-Log "sweep: rules unavailable: $($_.Exception.Message)" }
+  foreach ($rule in $rules) {
+    if ($moved -ge $SWEEP_MAX_EMAILS) { break }
+    try {
+      $rstore = Get-StoreFor ([string]$rule.mailbox)
+      $rinbox = $rstore.GetDefaultFolder(6)
+      $rtrash = $rstore.GetDefaultFolder(3)
+      $found = @()
+      foreach ($m in $rinbox.Items.Restrict('@SQL=' + (Sender-Filter ([string]$rule.sender)))) {
+        $mid = ''
+        try { $mid = [string]$m.PropertyAccessor.GetProperty($MSGID) } catch { }
+        if ($mid -and $kept.ContainsKey($mid)) { continue }
+        $found += , @($m, $mid)
+        if ($found.Count -ge $SWEEP_MAX_EMAILS) { break }
+      }
+      foreach ($pair in $found) {
+        if ($moved -ge $SWEEP_MAX_EMAILS) { break }
+        $m = $pair[0]; $mid = $pair[1]
+        $summary = ''
+        if ($rule.action -eq 'summarize') {
+          # No summary, no move: it stays in the Inbox and is tried next run.
+          try { $summary = Get-Summary $m } catch { Write-Log "sweep: summary failed, left in Inbox: $($_.Exception.Message)"; continue }
+        }
+        $received = To-Utc $m.ReceivedTime
+        $subject = Clean-Line ([string]$m.Subject)
+        $from = [string]$m.SenderName
+        $inTrash = $m.Move($rtrash)
+        $moved++
+        $key = 'msg:' + $(if ($mid) { $mid } else { $inTrash.EntryID })
+        $kind = if ($rule.action -eq 'summarize') { 'summary' } else { 'cleared' }
+        $batch[$kind + '|' + $key] = @{ source = $kind; item_key = $key; title = $(if ($subject) { $subject } else { '(no subject)' }); detail = $from
+          extra = ''; url = ''; received = $received; entry_id = $inTrash.EntryID; message_id = $mid; count = 1
+          mailbox = [string]$rule.mailbox; sender = [string]$rule.sender; summary = $summary }
+      }
+    } catch { Write-Log "sweep: a rule failed: $($_.Exception.Message)" }
+  }
+
   Send-SweepRecords @($batch.Values)
   if ($moved) { Write-Log "sweep: $moved emails to Trash, $($batch.Count) items recorded" }
   # A full run means more are waiting: come back in a minute, not fifteen.
@@ -802,6 +964,13 @@ while ($true) {
   if (((Get-Date) - $script:lastSweep).TotalMinutes -ge $SWEEP_EVERY_MIN) {
     $script:lastSweep = Get-Date
     try { Invoke-Sweep } catch { Write-Log "sweep failed: $($_.Exception.Message)"; $script:ol = $null }
+    # Once a day: the sender scan behind the Unsubscribe / Delete / Summarize buttons.
+    $lastScan = [datetime]::MinValue
+    try { if (Test-Path $ScanStamp) { $lastScan = [datetime]::Parse((Get-Content $ScanStamp -Raw).Trim()) } } catch { }
+    if (((Get-Date) - $lastScan).TotalHours -ge 24) {
+      Set-Content $ScanStamp (Get-Date -Format o) -Encoding ASCII
+      try { Get-Outlook; Invoke-SenderScan } catch { Write-Log "scan failed: $($_.Exception.Message)"; $script:ol = $null }
+    }
   }
   try {
     $job = Invoke-Rpc 'mcp_bridge_poll' @{ p_token = $script:cfg.token; p_note = $note }

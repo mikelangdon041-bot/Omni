@@ -124,7 +124,7 @@ function ago(ms: number): string {
   return `${Math.round(h / 24)} days ago`;
 }
 
-async function relay(userId: string, tool: string, args: Args): Promise<Record<string, unknown>> {
+export async function relay(userId: string, tool: string, args: Args): Promise<Record<string, unknown>> {
   const admin = createAdminClient();
 
   const { data: bridge } = await admin
@@ -428,8 +428,14 @@ async function sendOnce(userId: string, shaped: Args): Promise<Record<string, un
 // alert in mail_sweep_items (migration 0044). These two tools list them and
 // bring one email back; the Cleared Mail artifact page calls both.
 
-const SOURCES = ["linkedin", "slickdeals", "capitalone"] as const;
-const SOURCE_NAMES: Record<string, string> = { linkedin: "LinkedIn jobs", slickdeals: "Slickdeals", capitalone: "Capital One" };
+const SOURCES = ["linkedin", "slickdeals", "capitalone", "summary", "cleared"] as const;
+const SOURCE_NAMES: Record<string, string> = {
+  linkedin: "LinkedIn jobs",
+  slickdeals: "Slickdeals",
+  capitalone: "Capital One",
+  summary: "Summarized",
+  cleared: "Cleared by your rules",
+};
 /** Gmail deletes Trash for good after 30 days. */
 const TRASH_DAYS = 30;
 
@@ -438,11 +444,12 @@ export const PC_TOOLS = [
     name: "list_cleared_mail",
     title: "List cleared alert emails",
     description:
-      "List the LinkedIn job alerts, Slickdeals deals and Capital One alerts the PC moved out of the user's alerts mailbox into Trash: one entry per job, deal or alert (a job repeated across emails is listed once), newest first. Each has an id for restore_cleared_mail.",
+      "List emails the PC cleared out of the user's inboxes into Trash / Deleted Items: LinkedIn jobs, Slickdeals deals and Capital One alerts (one entry per job, deal or alert, however many emails repeated it), emails from senders the user chose to summarize (source summary, with a summary of each), and emails from senders the user chose to clear (source cleared). Newest first. Each has an id for restore_cleared_mail.",
     inputSchema: {
       type: "object",
       properties: {
-        source: { type: "string", enum: [...SOURCES], description: "Only one kind. Omit for all three." },
+        source: { type: "string", enum: [...SOURCES], description: "Only one kind. Omit for all." },
+        since: { type: "string", description: "Only items added to the list since this ISO date/time (for example, since yesterday's brief)." },
         limit: { type: "number", description: "Maximum entries, 1-500. Default 300." },
       },
     },
@@ -452,7 +459,7 @@ export const PC_TOOLS = [
     name: "restore_cleared_mail",
     title: "Bring a cleared email back",
     description:
-      "Move the email behind one list_cleared_mail entry from Trash back to the Inbox. Works only within 30 days of it being cleared (Gmail empties Trash after that).",
+      "Move the email behind one list_cleared_mail entry from Trash / Deleted Items back to the Inbox. Works only within 30 days of it being cleared (Trash is emptied after that).",
     inputSchema: {
       type: "object",
       properties: { id: { type: "string", description: "An id from list_cleared_mail." } },
@@ -477,6 +484,9 @@ interface SweepRow {
   message_id: string;
   trashed_at: string;
   restored_at: string | null;
+  mailbox: string;
+  sender: string;
+  summary: string;
 }
 
 const restorable = (r: SweepRow) => !r.restored_at && Date.now() - new Date(r.trashed_at).getTime() < TRASH_DAYS * 86400_000;
@@ -488,7 +498,7 @@ async function listCleared(userId: string, args: Args, tz: string): Promise<Resu
   if (!Number.isFinite(limitRaw) || limitRaw < 1) throw new ToolError("limit must be a positive number");
   let q = createAdminClient()
     .from("mail_sweep_items")
-    .select("id,source,title,detail,extra,url,first_seen,first_received,last_received,email_count,trashed_at,restored_at")
+    .select("id,source,title,detail,extra,url,first_seen,first_received,last_received,email_count,trashed_at,restored_at,mailbox,sender,summary")
     .eq("user_id", userId)
     // Newest FIRST APPEARANCE first: a job reposted in today's email stays where
     // it was instead of looking new.
@@ -496,6 +506,12 @@ async function listCleared(userId: string, args: Args, tz: string): Promise<Resu
     .order("last_received", { ascending: false })
     .limit(Math.min(500, Math.floor(limitRaw)));
   if (source) q = q.eq("source", source);
+  const since = str(args, "since");
+  if (since) {
+    const t = new Date(since);
+    if (Number.isNaN(t.getTime())) throw new ToolError("since must be an ISO date/time");
+    q = q.gte("first_seen", t.toISOString());
+  }
   const { data, error } = await q;
   if (error) throw new Error(`sweep list failed: ${error.code}`);
   const rows = (data || []) as SweepRow[];
@@ -512,6 +528,10 @@ async function listCleared(userId: string, args: Args, tz: string): Promise<Resu
     received: r.last_received,
     /** When it was added to this list: the page marks rows added since the last visit as new. */
     added: r.first_seen,
+    /** Which inbox it was cleared from ('' = the alerts mailbox). */
+    mailbox: r.mailbox,
+    sender: r.sender,
+    summary: r.summary,
     emails: r.email_count,
     cleared: r.trashed_at,
     restored: r.restored_at,
@@ -532,6 +552,7 @@ async function listCleared(userId: string, args: Args, tz: string): Promise<Resu
         i.restored ? "back in Inbox" : i.restorable ? "" : "no longer in Trash",
       ].filter(Boolean);
       lines.push(`- first seen ${fmtDateTime(new Date(i.first_received), tz)}  ${i.title}${bits.length ? `  (${bits.join("; ")})` : ""}`);
+      if (i.summary) for (const l of i.summary.split("\n")) lines.push(`  ${l}`);
       if (i.url) lines.push(`  ${i.url}`);
       lines.push(`  id: ${i.id}`);
     }
@@ -545,12 +566,12 @@ async function restoreCleared(userId: string, args: Args): Promise<Result> {
   const admin = createAdminClient();
   const { data: row } = await admin
     .from("mail_sweep_items")
-    .select("id,source,title,entry_id,message_id,trashed_at,restored_at")
+    .select("id,source,title,entry_id,message_id,trashed_at,restored_at,mailbox")
     .eq("user_id", userId)
     .eq("id", id)
     .maybeSingle();
   if (!row) throw new ToolError("No cleared item with that id.");
-  const data = await relay(userId, "restore_mail", { entry_id: row.entry_id, message_id: row.message_id });
+  const data = await relay(userId, "restore_mail", { entry_id: row.entry_id, message_id: row.message_id, mailbox: row.mailbox || "" });
   const restoredAt = new Date().toISOString();
   await admin.from("mail_sweep_items").update({ restored_at: restoredAt }).eq("id", id).eq("user_id", userId);
   const already = !!data.already;

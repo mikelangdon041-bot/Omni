@@ -1,0 +1,437 @@
+// Mail hub: unsubscribe, clear and summarize, across every Outlook account on
+// the user's PC. SERVER ONLY.
+//
+// The Omni bridge on the PC scans each mailbox once a day (mail_senders: who
+// emails the user and how to unsubscribe from them) and applies the user's
+// rules every 15 minutes (mail_rules: clear a sender to Trash with a record of
+// each email, or summarize it first). These tools are what the Cleared Mail
+// page and Claude call. Unsubscribing happens here, on the server: an RFC 8058
+// one-click POST, an email sent from the PC to the sender's unsubscribe
+// address, or Claude reading the sender's unsubscribe page and submitting it.
+
+import { lookup } from "node:dns/promises";
+import { isIP } from "node:net";
+import { anthropic } from "@/lib/anthropic";
+import { createAdminClient } from "@/lib/supabase/admin";
+import { sha256 } from "./crypto";
+import { ToolError } from "./errors";
+import { relay } from "./pc";
+import { str } from "./tools";
+
+type Args = Record<string, unknown>;
+type Result = { content: { type: "text"; text: string }[]; structuredContent?: Record<string, unknown>; isError?: boolean };
+
+/** Reads emails and unsubscribe pages, writes summaries. */
+export const MAIL_MODEL = process.env.ANTHROPIC_MAIL_MODEL || "claude-opus-5-5";
+
+export const MAILHUB_TOOLS = [
+  {
+    name: "list_senders",
+    title: "List who emails the user",
+    description:
+      "Everyone who emailed each of the user's mailboxes in the last 30 days (from the PC's daily scan), most frequent first: how many emails, the latest subject, whether and how they can be unsubscribed from, and any clear/summarize rule the user set.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        mailbox: { type: "string", description: "One mailbox address. Omit for all." },
+        limit: { type: "number", description: "Maximum senders per mailbox, 1-300. Default 150." },
+      },
+    },
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  },
+  {
+    name: "unsubscribe_sender",
+    title: "Unsubscribe from a sender",
+    description:
+      "Unsubscribe the user from a sender's emails: a one-click unsubscribe, an unsubscribe email, or opening the sender's unsubscribe page and choosing unsubscribe from all. Pages that need a sign-in or a CAPTCHA come back as needs_you with the link. Only when the user asked.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        mailbox: { type: "string", description: "The mailbox the emails come to (from list_senders)." },
+        sender: { type: "string", description: "The sender's address (from list_senders)." },
+      },
+      required: ["mailbox", "sender"],
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+  },
+  {
+    name: "set_mail_rule",
+    title: "Clear or summarize a sender",
+    description:
+      'Set what happens to a sender\'s email in one mailbox from now on: "clear" moves each one to Trash / Deleted Items and lists it in list_cleared_mail (source cleared); "summarize" does the same with a short summary of each (source summary); "none" removes the rule. Applied within 15 minutes, and every email can be brought back with restore_cleared_mail. Only when the user asked.',
+    inputSchema: {
+      type: "object",
+      properties: {
+        mailbox: { type: "string" },
+        sender: { type: "string", description: "An address, or @domain for everything from that domain." },
+        action: { type: "string", enum: ["clear", "summarize", "none"] },
+      },
+      required: ["mailbox", "sender", "action"],
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+];
+
+const MAILHUB_NAMES = new Set(MAILHUB_TOOLS.map((t) => t.name));
+export const isMailhubTool = (name: string) => MAILHUB_NAMES.has(name);
+
+const normSender = (s: string) => s.trim().toLowerCase();
+const okSender = (s: string) => /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(s) || /^@[^@\s]+\.[^@\s]+$/.test(s);
+
+// ------------------------------------------------------------------ Claude
+
+/** A few lines of what the email actually says. Used by the bridge before it clears a summarized sender. */
+export async function summarizeEmail(subject: string, from: string, text: string): Promise<string> {
+  const res = await anthropic().messages.create({
+    model: MAIL_MODEL,
+    max_tokens: 2000,
+    output_config: { effort: "low" },
+    system:
+      "You summarize one email for a busy reader who will not open it. Write 3 to 6 short bullet lines (each starting with '- ') covering what it actually says: the news, numbers, findings, dates and any action asked of the reader. No introduction, no sign-off, no opinion about the email. Plain text only.",
+    messages: [{ role: "user", content: `From: ${from}\nSubject: ${subject}\n\n${text.slice(0, 14000)}` }],
+  });
+  if (res.stop_reason === "refusal") throw new Error("summary refused");
+  const out = res.content.flatMap((b) => (b.type === "text" ? [b.text] : [])).join("\n").trim();
+  if (!out) throw new Error("empty summary");
+  return out.slice(0, 3000);
+}
+
+/** The PC's own token, as on the bridge RPCs: whose bridge is calling. */
+export async function bridgeUser(req: Request): Promise<string | null> {
+  const token = (req.headers.get("authorization") || "").replace(/^Bearer\s+/i, "").trim();
+  if (token.length < 20) return null;
+  const { data } = await createAdminClient().from("outlook_bridges").select("user_id").eq("token_hash", sha256(token)).maybeSingle();
+  return (data?.user_id as string) || null;
+}
+
+// --------------------------------------------------------- safe fetching
+//
+// Unsubscribe links come from email. Fetch only public https hosts, follow
+// redirects by hand (re-checking each hop), keep cookies across the steps of
+// one unsubscribe, and stop at a size and time limit.
+
+function privateAddress(ip: string): boolean {
+  if (isIP(ip) === 4) {
+    const [a, b] = ip.split(".").map(Number);
+    return a === 10 || a === 127 || a === 0 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127) || a >= 224;
+  }
+  const v = ip.toLowerCase();
+  return v === "::1" || v === "::" || v.startsWith("fc") || v.startsWith("fd") || v.startsWith("fe80") || v.startsWith("::ffff:");
+}
+
+async function checkUrl(raw: string): Promise<URL> {
+  let u: URL;
+  try {
+    u = new URL(raw);
+  } catch {
+    throw new ToolError("The unsubscribe link is not a valid address.");
+  }
+  if (u.protocol !== "https:") throw new ToolError("Only https unsubscribe links are opened.");
+  const addrs = isIP(u.hostname) ? [{ address: u.hostname }] : await lookup(u.hostname, { all: true }).catch(() => []);
+  if (!addrs.length) throw new ToolError(`Couldn't find ${u.hostname}.`);
+  if (addrs.some((a) => privateAddress(a.address))) throw new ToolError("That unsubscribe link points at a private network address; not opened.");
+  return u;
+}
+
+type Jar = Map<string, string>;
+
+async function safeFetch(raw: string, init: { method: "GET" | "POST"; body?: string; contentType?: string }, jar: Jar) {
+  let url = await checkUrl(raw);
+  let method = init.method;
+  let body = init.body;
+  for (let hop = 0; hop < 6; hop++) {
+    const headers: Record<string, string> = {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36",
+      Accept: "text/html,application/xhtml+xml,*/*;q=0.8",
+    };
+    if (jar.size) headers.Cookie = [...jar].map(([k, v]) => `${k}=${v}`).join("; ");
+    if (body !== undefined) headers["Content-Type"] = init.contentType || "application/x-www-form-urlencoded";
+    const res = await fetch(url, { method, headers, body, redirect: "manual", signal: AbortSignal.timeout(15_000) });
+    for (const c of res.headers.getSetCookie?.() || []) {
+      const [pair] = c.split(";");
+      const i = pair.indexOf("=");
+      if (i > 0) jar.set(pair.slice(0, i).trim(), pair.slice(i + 1).trim());
+    }
+    const loc = res.headers.get("location");
+    if (res.status >= 300 && res.status < 400 && loc) {
+      url = await checkUrl(new URL(loc, url).toString());
+      if (res.status !== 307 && res.status !== 308) {
+        method = "GET";
+        body = undefined;
+      }
+      continue;
+    }
+    const buf = await res.arrayBuffer();
+    const text = new TextDecoder().decode(buf.slice(0, 1_500_000));
+    return { status: res.status, url: url.toString(), text };
+  }
+  throw new ToolError("The unsubscribe link redirected too many times.");
+}
+
+/** Page HTML with scripts, styles, images and comments removed, so Claude reads the forms and words. */
+function readableHtml(html: string): string {
+  return html
+    .replace(/<!--[\s\S]*?-->/g, "")
+    .replace(/<(script|style|svg|noscript|head)[\s\S]*?<\/\1>/gi, "")
+    .replace(/<img\b[^>]*>/gi, "")
+    .replace(/\s(style|class|srcset|data-[\w-]+)="[^"]*"/gi, "")
+    .replace(/\s{2,}/g, " ")
+    .slice(0, 60_000);
+}
+
+interface PageStep {
+  status: "done" | "submit" | "needs_you";
+  note: string;
+  submit?: { url: string; method: "GET" | "POST"; fields: { name: string; value: string }[] };
+}
+
+const STEP_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["status", "note", "submit_url", "submit_method", "fields"],
+  properties: {
+    status: { type: "string", enum: ["done", "submit", "needs_you"] },
+    note: { type: "string" },
+    submit_url: { type: "string" },
+    submit_method: { type: "string", enum: ["GET", "POST", ""] },
+    fields: {
+      type: "array",
+      items: { type: "object", additionalProperties: false, required: ["name", "value"], properties: { name: { type: "string" }, value: { type: "string" } } },
+    },
+  },
+};
+
+async function readUnsubPage(pageUrl: string, html: string, email: string, sender: string, step: number): Promise<PageStep> {
+  const res = await anthropic().messages.create({
+    model: MAIL_MODEL,
+    max_tokens: 4000,
+    output_config: { effort: "low", format: { type: "json_schema", schema: STEP_SCHEMA } },
+    system: [
+      "You are unsubscribing a person from ALL marketing and notification emails from one sender, using the sender's own unsubscribe page. You see the page's HTML.",
+      "Answer with one of:",
+      '- status "done" if the page says the person is now unsubscribed (or already was).',
+      '- status "submit" with the form to send: submit_url (the form action, resolved against the page address; the page address itself if the form has no action), submit_method, and fields: every field the form sends, hidden ones included, with values chosen so the person is unsubscribed from everything (tick "unsubscribe from all", untick every list, pick the opt-out option). Include the submit button\'s own name/value if it has a name. If a field asks for an email address, use the person\'s address. Never enter anything else about the person.',
+      '- status "needs_you" if the page needs a sign-in, a password, a CAPTCHA, only works with JavaScript, or you cannot tell what to do. Say why in note.',
+      "note: one short plain sentence for the person, for example 'Unsubscribed from all Orgain emails.' or 'The page asks you to sign in first.'",
+      'For status other than "submit", set submit_url to "", submit_method to "" and fields to [].',
+    ].join("\n"),
+    messages: [
+      {
+        role: "user",
+        content: `Sender: ${sender}\nThe person's email address: ${email}\nStep ${step + 1} of at most 3.\nPage address: ${pageUrl}\n\nPage HTML:\n${readableHtml(html)}`,
+      },
+    ],
+  });
+  if (res.stop_reason === "refusal") return { status: "needs_you", note: "Couldn't read that unsubscribe page." };
+  const text = res.content.flatMap((b) => (b.type === "text" ? [b.text] : [])).join("");
+  let j: { status: PageStep["status"]; note: string; submit_url: string; submit_method: string; fields: { name: string; value: string }[] };
+  try {
+    j = JSON.parse(text);
+  } catch {
+    return { status: "needs_you", note: "Couldn't read that unsubscribe page." };
+  }
+  if (j.status === "submit" && j.submit_url) {
+    return { status: "submit", note: j.note, submit: { url: j.submit_url, method: j.submit_method === "GET" ? "GET" : "POST", fields: j.fields || [] } };
+  }
+  return { status: j.status === "done" ? "done" : "needs_you", note: j.note || "" };
+}
+
+async function unsubscribeByPage(url: string, email: string, sender: string): Promise<{ status: "done" | "needs_you"; note: string }> {
+  const jar: Jar = new Map();
+  let page = await safeFetch(url, { method: "GET" }, jar);
+  for (let step = 0; step < 3; step++) {
+    if (page.status >= 400) return { status: "needs_you", note: `The unsubscribe page answered with an error (${page.status}). Open it yourself.` };
+    const next = await readUnsubPage(page.url, page.text, email, sender, step);
+    if (next.status !== "submit" || !next.submit) return { status: next.status === "done" ? "done" : "needs_you", note: next.note };
+    const target = new URL(next.submit.url, page.url);
+    const form = new URLSearchParams(next.submit.fields.map((f) => [f.name, f.value]));
+    if (next.submit.method === "GET") {
+      form.forEach((v, k) => target.searchParams.set(k, v));
+      page = await safeFetch(target.toString(), { method: "GET" }, jar);
+    } else {
+      page = await safeFetch(target.toString(), { method: "POST", body: form.toString() }, jar);
+    }
+  }
+  return { status: "needs_you", note: "The unsubscribe page kept asking for more steps. Open it yourself to finish." };
+}
+
+// -------------------------------------------------------------------- tools
+
+interface SenderRow {
+  mailbox: string;
+  sender: string;
+  name: string;
+  emails_30d: number;
+  last_received: string | null;
+  last_subject: string;
+  unsub_kind: string;
+  unsub_url: string;
+  unsub_mailto: string;
+  unsub_status: string;
+  unsub_note: string;
+  unsub_at: string | null;
+}
+
+async function listSenders(userId: string, args: Args): Promise<Result> {
+  const mailbox = str(args, "mailbox");
+  const limitRaw = args.limit === undefined ? 150 : Number(args.limit);
+  if (!Number.isFinite(limitRaw) || limitRaw < 1) throw new ToolError("limit must be a positive number");
+  const limit = Math.min(300, Math.floor(limitRaw));
+  const admin = createAdminClient();
+  let q = admin
+    .from("mail_senders")
+    .select("mailbox,sender,name,emails_30d,last_received,last_subject,unsub_kind,unsub_url,unsub_mailto,unsub_status,unsub_note,unsub_at")
+    .eq("user_id", userId)
+    .gt("emails_30d", 0)
+    .order("emails_30d", { ascending: false })
+    .order("last_received", { ascending: false })
+    .limit(1500);
+  if (mailbox) q = q.eq("mailbox", mailbox);
+  const [{ data, error }, { data: rules }, { data: scan }] = await Promise.all([
+    q,
+    admin.from("mail_rules").select("mailbox,sender,action").eq("user_id", userId),
+    admin.from("mail_senders").select("scanned_at").eq("user_id", userId).order("scanned_at", { ascending: false }).limit(1),
+  ]);
+  if (error) throw new Error(`sender list failed: ${error.code}`);
+  const ruleOf = new Map((rules || []).map((r) => [`${r.mailbox}|${r.sender}`, r.action as string]));
+  const perBox = new Map<string, number>();
+  const senders = ((data || []) as SenderRow[])
+    .filter((r) => {
+      const n = (perBox.get(r.mailbox) || 0) + 1;
+      perBox.set(r.mailbox, n);
+      return n <= limit;
+    })
+    .map((r) => {
+      const domain = "@" + r.sender.split("@")[1];
+      return {
+        mailbox: r.mailbox,
+        sender: r.sender,
+        name: r.name,
+        emails: r.emails_30d,
+        last_received: r.last_received,
+        last_subject: r.last_subject,
+        can_unsubscribe: r.unsub_kind !== "none",
+        unsubscribe_by: r.unsub_kind,
+        unsubscribe: r.unsub_status || null,
+        unsubscribe_note: r.unsub_note,
+        unsubscribe_link: r.unsub_status === "needs_you" ? r.unsub_url : "",
+        rule: ruleOf.get(`${r.mailbox}|${r.sender}`) || ruleOf.get(`${r.mailbox}|${domain}`) || null,
+      };
+    });
+  const mailboxes = [...new Set(senders.map((s) => s.mailbox))];
+  const lines = senders.length ? [`Senders in the last 30 days (scanned ${scan?.[0]?.scanned_at ? new Date(scan[0].scanned_at).toISOString().slice(0, 16).replace("T", " ") + " UTC" : "never"}):`] : ["No sender scan yet. The PC scans each mailbox once a day."];
+  for (const mb of mailboxes) {
+    lines.push("", mb);
+    for (const s of senders.filter((x) => x.mailbox === mb)) {
+      const bits = [
+        `${s.emails} email${s.emails === 1 ? "" : "s"}`,
+        s.rule ? `rule: ${s.rule}` : "",
+        s.unsubscribe ? `unsubscribe: ${s.unsubscribe}` : s.can_unsubscribe ? `can unsubscribe (${s.unsubscribe_by})` : "",
+      ].filter(Boolean);
+      lines.push(`- ${s.name ? `${s.name} <${s.sender}>` : s.sender}  (${bits.join("; ")})  latest: ${s.last_subject}`);
+    }
+  }
+  return { content: [{ type: "text", text: lines.join("\n") }], structuredContent: { senders, mailboxes } };
+}
+
+async function unsubscribeSender(userId: string, args: Args): Promise<Result> {
+  const mailbox = str(args, "mailbox");
+  const sender = normSender(str(args, "sender") || "");
+  if (!mailbox || !sender) throw new ToolError("mailbox and sender are required (from list_senders)");
+  const admin = createAdminClient();
+  const { data: row } = await admin
+    .from("mail_senders")
+    .select("mailbox,sender,name,unsub_kind,unsub_url,unsub_mailto,unsub_status")
+    .eq("user_id", userId)
+    .eq("mailbox", mailbox)
+    .eq("sender", sender)
+    .maybeSingle();
+  if (!row) throw new ToolError("That sender isn't in the last scan of that mailbox.");
+  if (row.unsub_kind === "none") throw new ToolError("This sender's emails have no unsubscribe option. Clear them instead.");
+
+  let outcome: { status: "done" | "needs_you" | "failed"; note: string };
+  try {
+    if (row.unsub_kind === "one-click") {
+      const u = await checkUrl(row.unsub_url);
+      const res = await fetch(u, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: "List-Unsubscribe=One-Click",
+        redirect: "follow",
+        signal: AbortSignal.timeout(15_000),
+      });
+      outcome = res.ok
+        ? { status: "done", note: `Unsubscribed from ${row.name || sender}.` }
+        : await unsubscribeByPage(row.unsub_url, mailbox, row.name || sender);
+    } else if (row.unsub_kind === "mailto") {
+      const m = /^mailto:([^?]+)(\?.*)?$/i.exec(row.unsub_mailto);
+      if (!m) throw new ToolError("The unsubscribe address is malformed.");
+      const params = new URLSearchParams((m[2] || "").slice(1));
+      await relay(userId, "send_unsub_mail", {
+        mailbox,
+        to: decodeURIComponent(m[1]),
+        subject: params.get("subject") || "unsubscribe",
+        body: params.get("body") || "unsubscribe",
+      });
+      outcome = { status: "done", note: `Sent ${row.name || sender} an unsubscribe email from ${mailbox}.` };
+    } else {
+      outcome = await unsubscribeByPage(row.unsub_url, mailbox, row.name || sender);
+    }
+  } catch (e) {
+    outcome = { status: "failed", note: e instanceof ToolError ? e.message : "The unsubscribe didn't go through. Try again, or open the link yourself." };
+    if (!(e instanceof ToolError)) console.error(`[mcp] unsubscribe failed: ${(e as Error).name}`);
+  }
+  await admin
+    .from("mail_senders")
+    .update({ unsub_status: outcome.status, unsub_note: outcome.note.slice(0, 300), unsub_at: new Date().toISOString() })
+    .eq("user_id", userId)
+    .eq("mailbox", mailbox)
+    .eq("sender", sender);
+  const link = outcome.status === "done" ? "" : row.unsub_url;
+  return {
+    content: [{ type: "text", text: `${outcome.note}${link ? `\nUnsubscribe page: ${link}` : ""}` }],
+    structuredContent: { status: outcome.status, note: outcome.note, link },
+  };
+}
+
+async function setMailRule(userId: string, args: Args): Promise<Result> {
+  const mailbox = str(args, "mailbox");
+  const sender = normSender(str(args, "sender") || "");
+  const action = str(args, "action");
+  if (!mailbox) throw new ToolError("mailbox is required");
+  if (!okSender(sender)) throw new ToolError("sender must be an email address or @domain");
+  if (!["clear", "summarize", "none"].includes(action || "")) throw new ToolError('action must be "clear", "summarize" or "none"');
+  const admin = createAdminClient();
+  if (action === "none") {
+    await admin.from("mail_rules").delete().eq("user_id", userId).eq("mailbox", mailbox).eq("sender", sender);
+    return { content: [{ type: "text", text: `Removed the rule for ${sender} in ${mailbox}. Their email stays in the Inbox from now on.` }], structuredContent: { mailbox, sender, rule: null } };
+  }
+  const { error } = await admin
+    .from("mail_rules")
+    .upsert({ user_id: userId, mailbox, sender, action }, { onConflict: "user_id,mailbox,sender" });
+  if (error) throw new Error(`rule save failed: ${error.code}`);
+  const what = action === "clear" ? "cleared to Trash" : "summarized and cleared to Trash";
+  return {
+    content: [{ type: "text", text: `From now on, email from ${sender} in ${mailbox} is ${what} within 15 minutes, and listed so any of it can be brought back.` }],
+    structuredContent: { mailbox, sender, rule: action },
+  };
+}
+
+export async function callMailhubTool(userId: string, name: string, args: Args): Promise<Result> {
+  try {
+    switch (name) {
+      case "list_senders":
+        return await listSenders(userId, args || {});
+      case "unsubscribe_sender":
+        return await unsubscribeSender(userId, args || {});
+      case "set_mail_rule":
+        return await setMailRule(userId, args || {});
+      default:
+        throw new ToolError(`Unknown tool: ${name}`);
+    }
+  } catch (e) {
+    if (e instanceof ToolError) return { content: [{ type: "text", text: e.message }], isError: true };
+    console.error(`[mcp] ${name} failed: ${(e as Error).message?.slice(0, 120)}`);
+    return { content: [{ type: "text", text: "Something went wrong. Try again." }], isError: true };
+  }
+}
