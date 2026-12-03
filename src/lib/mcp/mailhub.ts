@@ -201,7 +201,7 @@ const STEP_SCHEMA = {
   },
 };
 
-async function readUnsubPage(pageUrl: string, html: string, email: string, sender: string, step: number): Promise<PageStep> {
+export async function readUnsubPage(pageUrl: string, html: string, email: string, sender: string, step: number): Promise<PageStep> {
   const res = await anthropic().messages.create({
     model: MAIL_MODEL,
     max_tokens: 4000,
