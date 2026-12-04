@@ -15,7 +15,7 @@ const AUTH_PATHS = ["/login", "/register"];
 // way. And the pane itself has to be allowed to render its own sign-in prompt:
 // bouncing it to /login puts a full login page inside a 400px panel whose
 // post-login redirect goes to the dashboard, with no way back to the add-in.
-const OPEN_PATHS = ["/outlook"];
+const OPEN_PATHS = ["/outlook", "/privacy", "/terms"];
 
 // The proxy already pays for one `getUser()` on every request. It forwards the
 // verified id on this request header so server components don't have to make
