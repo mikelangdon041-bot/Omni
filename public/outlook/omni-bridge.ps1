@@ -1105,12 +1105,19 @@ function Send-SweepRecords($Items) {
 function Invoke-Sweep {
   if (-not $script:cfg.sweep_mailbox) { return }
   Get-Outlook
-  $store = Get-SweepStore
-  $inbox = $store.GetDefaultFolder(6)
-  $trash = $store.GetDefaultFolder(3)
   $batch = @{}
   $moved = 0
   $kept = Get-Kept
+  # The alert senders (LinkedIn, Slickdeals, Capital One) in both Gmail
+  # accounts: Slickdeals turned out to flood the main Gmail, not the alerts one.
+  # Work (Exchange) and iCloud are left to the user's own rules.
+  $personal = @()
+  for ($ai = 1; $ai -le $script:ns.Accounts.Count; $ai++) { $acc = $script:ns.Accounts.Item($ai); if ($acc.AccountType -ne 0 -and ([string]$acc.SmtpAddress) -like '*@gmail.com') { $personal += [string]$acc.SmtpAddress } }
+  foreach ($mbox in $personal) {
+  $store = $null
+  try { $store = Get-StoreFor $mbox } catch { continue }
+  $inbox = $store.GetDefaultFolder(6)
+  $trash = $store.GetDefaultFolder(3)
   foreach ($src in $SWEEP_SOURCES) {
     # Collect first: moving items while walking a Restrict result skips some.
     $found = @()
@@ -1138,15 +1145,16 @@ function Invoke-Sweep {
           $key = $src.source + '|' + $it.item_key
           if ($batch.ContainsKey($key)) {
             $b = $batch[$key]; $b.count++
-            if ($received -gt $b.received) { $b.received = $received; $b.entry_id = $inTrash.EntryID; $b.message_id = $mid }
+            if ($received -gt $b.received) { $b.received = $received; $b.entry_id = $inTrash.EntryID; $b.message_id = $mid; $b.mailbox = $mbox }
           } else {
-            $it.source = $src.source; $it.received = $received; $it.entry_id = $inTrash.EntryID; $it.message_id = $mid; $it.count = 1
+            $it.source = $src.source; $it.received = $received; $it.entry_id = $inTrash.EntryID; $it.message_id = $mid; $it.count = 1; $it.mailbox = $mbox
             $batch[$key] = $it
           }
         }
       } catch { Write-Log "sweep: skipped one $($src.source) email: $($_.Exception.Message)" }
     }
   }
+  }   # each personal mailbox
   # The user's own rules: clear (record the subject) or summarize, any mailbox.
   # (PS 5.1's Invoke-RestMethod returns a JSON array as one object: unroll it.)
   $rules = @()
