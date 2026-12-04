@@ -1113,7 +1113,11 @@ function Invoke-Sweep {
   # Work (Exchange) and iCloud are left to the user's own rules.
   $personal = @()
   for ($ai = 1; $ai -le $script:ns.Accounts.Count; $ai++) { $acc = $script:ns.Accounts.Item($ai); if ($acc.AccountType -ne 0 -and ([string]$acc.SmtpAddress) -like '*@gmail.com') { $personal += [string]$acc.SmtpAddress } }
+  # Gmail accounts connected to Omni directly are cleared on the server; leave them be.
+  $serverOwned = @()
+  try { $serverOwned = @((Invoke-Rpc 'mcp_bridge_gmail_connected' @{ p_token = $script:cfg.token }) | ForEach-Object { [string]$_ }) } catch { Write-Log "sweep: connected list unavailable: $($_.Exception.Message)" }
   foreach ($mbox in $personal) {
+  if ($serverOwned -contains $mbox.ToLower()) { continue }
   $store = $null
   try { $store = Get-StoreFor $mbox } catch { continue }
   $inbox = $store.GetDefaultFolder(6)
@@ -1161,6 +1165,8 @@ function Invoke-Sweep {
   try { $rules = @((Invoke-Rpc 'mcp_bridge_rules' @{ p_token = $script:cfg.token }) | ForEach-Object { $_ }) } catch { Write-Log "sweep: rules unavailable: $($_.Exception.Message)" }
   foreach ($rule in $rules) {
     if ($moved -ge $SWEEP_MAX_EMAILS) { break }
+    $rmbox = [string]$rule.mailbox; if (-not $rmbox) { $rmbox = [string]$script:cfg.sweep_mailbox }
+    if ($serverOwned -contains $rmbox.ToLower()) { continue }
     try {
       $rstore = Get-StoreFor ([string]$rule.mailbox)
       $rinbox = $rstore.GetDefaultFolder(6)

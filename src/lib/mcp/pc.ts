@@ -15,6 +15,7 @@
 // Outlook id instead.
 
 import { createAdminClient } from "@/lib/supabase/admin";
+import { restoreGmail } from "@/lib/gmail";
 import { sha256 } from "./crypto";
 import { ToolError } from "./errors";
 import { checkTimeZone, fmtDateTime, fmtDay, fmtTime, parseWhen } from "./time";
@@ -571,7 +572,14 @@ async function restoreCleared(userId: string, args: Args): Promise<Result> {
     .eq("id", id)
     .maybeSingle();
   if (!row) throw new ToolError("No cleared item with that id.");
-  const data = await relay(userId, "restore_mail", { entry_id: row.entry_id, message_id: row.message_id, mailbox: row.mailbox || "" });
+  // A Gmail account connected to Omni directly is restored through Gmail, PC on or off.
+  const gmailId = row.entry_id.startsWith("gmail:") ? row.entry_id.slice(6) : "";
+  let data: Record<string, unknown> | null = row.mailbox ? await restoreGmail(userId, row.mailbox, gmailId, row.message_id || "").catch((e) => {
+    if (gmailId) throw new ToolError((e as Error).message);
+    return null;
+  }) : null;
+  if (!data && gmailId) throw new ToolError("That Gmail account is no longer connected to Omni; connect it again to bring this back.");
+  if (!data) data = await relay(userId, "restore_mail", { entry_id: row.entry_id, message_id: row.message_id, mailbox: row.mailbox || "" });
   const restoredAt = new Date().toISOString();
   await admin.from("mail_sweep_items").update({ restored_at: restoredAt }).eq("id", id).eq("user_id", userId);
   const already = !!data.already;
