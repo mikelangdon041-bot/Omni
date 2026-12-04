@@ -101,7 +101,7 @@ export async function summarizeEmail(subject: string, from: string, text: string
     max_tokens: 2000,
     output_config: { effort: "low" },
     system:
-      "You summarize one email for a busy reader who will not open it. Write 3 to 6 short bullet lines (each starting with '- ') covering what it actually says: the news, numbers, findings, dates and any action asked of the reader. No introduction, no sign-off, no opinion about the email. Plain text only.",
+      "You summarize one email for a busy reader who will not open it, so they must learn what it says, not just what it is about. Write short bullet lines (each starting with '- '), usually 3 to 6, up to 10 when the email is a list. Give the specifics: when it lists questions, tips, findings or items, name each one with its answer or key point in a few words (for example, not 'Answers the top 8 questions about Medigap' but one line per question with its answer). Include the numbers, dates, names and any action asked of the reader. Never write that it 'discusses', 'covers' or 'explains' something without saying what it says. No introduction, no sign-off, no opinion about the email. Plain text only.",
     messages: [{ role: "user", content: `From: ${from}\nSubject: ${subject}\n\n${text.slice(0, 14000)}` }],
   });
   if (res.stop_reason === "refusal") throw new Error("summary refused");
@@ -117,20 +117,21 @@ export async function summarizeAlert(subject: string, from: string, text: string
     max_tokens: 600,
     output_config: { effort: "low" },
     system:
-      "You turn one account or bank alert email into a single plain sentence with the facts it actually gives: what happened, amounts, old and new limits, merchant names, card or account (last 4 digits if shown), and dates. Example: 'Venture card credit limit raised from $12,000 to $18,500.' or '$84.12 credit from TRIVAGODEALS posted to Venture ...1234 on Jun 19.' If it is an offer or ad, say what is offered and by when in one sentence. No preamble.",
+      "You turn one bank or card email into a short headline for a list the reader skims. Lead with the fact itself, never with the bank or program name: do not start with or mention 'Capital One', 'Capital One Shopping', 'Capital One Travel', 'CreditWise' or the reader's name. Under 90 characters, no full stop. Account alerts: the account (last 4 digits if shown), then the facts with numbers. Examples: 'Venture ...8380 statement: $1,197.58, $25 minimum due Dec 14 (AutoPay)', 'Credit limit raised from $12,000 to $18,500', 'Credit score up (FICO 8, TransUnion); new score not given', '13/13 payments on time, credit use down from 6% to 5%'. Offer emails: only the first one or two offers at the top of the email, which are the ones picked for the reader; ignore the rest. Format 'Merchant: what you get, deadline'. Examples: 'Walgreens: up to 14X miles, through Nov 22', 'DoorDash: up to 25X miles; Klook: up to 8X miles'. Leave out fine print. No preamble.",
     messages: [{ role: "user", content: `From: ${from}\nSubject: ${subject}\n\n${text.slice(0, 8000)}` }],
   });
   if (res.stop_reason === "refusal") throw new Error("alert summary refused");
   const out = res.content.flatMap((b) => (b.type === "text" ? [b.text] : [])).join(" ").trim();
   if (!out) throw new Error("empty alert summary");
-  return out.replace(/\s+/g, " ").slice(0, 400);
+  return out.replace(/\s+/g, " ").replace(/^(capital one( shopping| travel)?|creditwise)\s*[:,-]\s*/i, "").replace(/\.$/, "").slice(0, 200);
 }
 
 const JOB_SCHEMA = {
   type: "object",
   additionalProperties: false,
-  required: ["area", "pay", "where", "company"],
+  required: ["area", "pay", "where", "company", "territory"],
   properties: {
+    territory: { type: "string", enum: ["in", "out", "not stated"] },
     area: { type: "string" },
     pay: { type: "string" },
     where: { type: "string" },
@@ -139,19 +140,39 @@ const JOB_SCHEMA = {
 };
 
 /** Disease area, pay, location and what the company does, from a LinkedIn job page's text. */
-export async function enrichJob(title: string, detail: string, page: string): Promise<{ area: string; pay: string; where: string; company: string }> {
+const territoryRule = (home: string) =>
+  ` territory: these field jobs are usually listed as remote but cover a territory. The reader lives in ${home}. 'in' if the territory or base named in the title, location or text covers ${home} (for Los Angeles that includes Southern California, California, West, Western US, West Coast, Pacific and Southwest), 'out' if it names a territory or base that does not (for example Pacific Northwest, East, Central, New York, or a city elsewhere), 'not stated' if no territory or base is named (a plain 'United States (Remote)' with no region).`;
+
+type Territory = "in" | "out" | "not stated";
+
+/** Does a job's territory cover where the reader lives? From the title and listing alone (when the page could not be read). */
+export async function jobTerritory(title: string, detail: string, home: string): Promise<Territory> {
+  const schema = { type: "object", additionalProperties: false, required: ["territory"], properties: { territory: { type: "string", enum: ["in", "out", "not stated"] } } };
+  const res = await anthropic().messages.create({
+    model: MAIL_MODEL,
+    max_tokens: 300,
+    output_config: { effort: "low", format: { type: "json_schema", schema } },
+    system: "You classify one job listing." + territoryRule(home),
+    messages: [{ role: "user", content: `Job: ${title}\nListed as: ${detail}` }],
+  });
+  if (res.stop_reason === "refusal") return "not stated";
+  const out = res.content.flatMap((b) => (b.type === "text" ? [b.text] : [])).join("");
+  return (JSON.parse(out) as { territory: Territory }).territory;
+}
+
+export async function enrichJob(title: string, detail: string, page: string, home = ""): Promise<{ area: string; pay: string; where: string; company: string; territory: Territory }> {
   const res = await anthropic().messages.create({
     model: MAIL_MODEL,
     max_tokens: 1200,
     output_config: { effort: "low", format: { type: "json_schema", schema: JOB_SCHEMA } },
     system:
-      "You read a LinkedIn job posting's page text for a medical affairs leader deciding whether to open it. Fill: area: the therapeutic or disease area and specific diseases or products named (e.g. 'Neuroscience: epilepsy, Dravet syndrome'), or 'Not stated'. pay: the salary or range exactly as posted with the period (e.g. '$268K-$402K / year'), or ''. where: city/state or region and whether remote, hybrid or on-site, plus travel percentage if stated. company: one short sentence on what the company is and does (size or stage if stated). Use only what the text says.",
+      "You read a LinkedIn job posting's page text for a medical affairs leader deciding whether to open it. Fill: area: the therapeutic or disease area and specific diseases or products named (e.g. 'Neuroscience: epilepsy, Dravet syndrome'), or 'Not stated'. pay: the salary or range exactly as posted with the period (e.g. '$268K-$402K / year'), or ''. where: city/state or region and whether remote, hybrid or on-site, plus travel percentage if stated. company: one short sentence on what the company is and does (size or stage if stated). Use only what the text says." + (home ? territoryRule(home) : " territory: 'not stated'."),
     messages: [{ role: "user", content: `Job: ${title}\nListed as: ${detail}\n\nPage text:\n${page.slice(0, 14000)}` }],
   });
   if (res.stop_reason === "refusal") throw new Error("job enrich refused");
   const out = res.content.flatMap((b) => (b.type === "text" ? [b.text] : [])).join("");
-  const j = JSON.parse(out) as { area: string; pay: string; where: string; company: string };
-  return { area: j.area || "", pay: j.pay || "", where: j.where || "", company: j.company || "" };
+  const j = JSON.parse(out) as { area: string; pay: string; where: string; company: string; territory: Territory };
+  return { area: j.area || "", pay: j.pay || "", where: j.where || "", company: j.company || "", territory: j.territory || "not stated" };
 }
 
 const PAYMENT_SCHEMA = {

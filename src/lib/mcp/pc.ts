@@ -454,9 +454,23 @@ export const PC_TOOLS = [
         since: { type: "string", description: "Only items added to the list since this ISO date/time (for example, since yesterday's brief)." },
         limit: { type: "number", description: "Maximum entries, 1-500. Default 300." },
         include_read: { type: "boolean", description: "Also list alerts and summaries whose emails the user had already read. Default false: only unread ones (everything from source cleared is always listed)." },
+        include_hidden: { type: "boolean", description: "Also list items the user marked seen, and LinkedIn jobs whose territory doesn't cover where the user lives. Default false." },
       },
     },
     annotations: { readOnlyHint: true, openWorldHint: false },
+  },
+  {
+    name: "mark_cleared_seen",
+    title: "Mark cleared items seen",
+    description: "Hide list_cleared_mail entries the user has looked at: every current entry of one source, or the given ids. They stay in Trash and can still be brought back from Gmail or Outlook; new entries keep appearing.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        source: { type: "string", enum: [...SOURCES], description: "Mark every entry of this kind seen." },
+        ids: { type: "array", items: { type: "string" }, description: "Or these ids from list_cleared_mail." },
+      },
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   {
     name: "clear_now",
@@ -519,6 +533,8 @@ async function listCleared(userId: string, args: Args, tz: string): Promise<Resu
   if (source) q = q.eq("source", source);
   // Alerts and summaries the user had already read are cleared but not listed.
   if (!bool(args, "include_read")) q = q.or("unread.eq.true,source.eq.cleared");
+  // Marked seen, or a field job whose territory doesn't cover where the user lives.
+  if (!bool(args, "include_hidden")) q = q.is("seen_at", null).neq("fit", "out");
   const since = str(args, "since");
   if (since) {
     const t = new Date(since);
@@ -601,6 +617,19 @@ async function restoreCleared(userId: string, args: Args): Promise<Result> {
   };
 }
 
+async function markSeen(userId: string, args: Args): Promise<Result> {
+  const source = str(args, "source");
+  const ids = Array.isArray(args.ids) ? args.ids.map(String).filter((i) => /^[0-9a-f-]{36}$/i.test(i)) : [];
+  if (!source && !ids.length) throw new ToolError("Give a source or ids.");
+  if (source && !SOURCES.includes(source as (typeof SOURCES)[number])) throw new ToolError(`source must be one of ${SOURCES.join(", ")}`);
+  let q = createAdminClient().from("mail_sweep_items").update({ seen_at: new Date().toISOString() }).eq("user_id", userId).is("seen_at", null);
+  q = source ? q.eq("source", source) : q.in("id", ids);
+  const { data, error } = await q.select("id");
+  if (error) throw new Error(`mark seen failed: ${error.code}`);
+  const n = (data || []).length;
+  return { content: [{ type: "text", text: `Marked ${n} item${n === 1 ? "" : "s"} seen.` }], structuredContent: { marked: n } };
+}
+
 async function clearNow(userId: string): Promise<Result> {
   const admin = createAdminClient();
   const { data: accounts } = await admin.from("gmail_accounts").select("email").eq("user_id", userId).eq("last_error", "");
@@ -624,6 +653,7 @@ export async function callPcTool(userId: string, name: string, args: Args): Prom
     if (name === "list_cleared_mail") return await listCleared(userId, args || {}, tz);
     if (name === "restore_cleared_mail") return await restoreCleared(userId, args || {});
     if (name === "clear_now") return await clearNow(userId);
+    if (name === "mark_cleared_seen") return await markSeen(userId, args || {});
     const shaped = shape(name, args || {});
     const data = name === "send_mail" ? await sendOnce(userId, shaped) : await relay(userId, name, shaped);
     return { content: [{ type: "text", text: format(name, data, shaped, tz) }] };

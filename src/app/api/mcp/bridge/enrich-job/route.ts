@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/admin";
-import { bridgeUser, enrichJob } from "@/lib/mcp/mailhub";
+import { bridgeUser, enrichJob, jobTerritory } from "@/lib/mcp/mailhub";
 
 export const runtime = "nodejs";
 export const maxDuration = 60;
@@ -21,17 +21,23 @@ export async function POST(req: Request) {
   const id = String(body.id || "");
   if (!/^[0-9a-f-]{36}$/i.test(id)) return NextResponse.json({ error: "bad id" }, { status: 400 });
   const admin = createAdminClient();
-  const { data: job } = await admin.from("mail_sweep_items").select("id,title,detail,extra").eq("id", id).eq("user_id", userId).eq("source", "linkedin").maybeSingle();
+  const { data: job } = await admin.from("mail_sweep_items").select("id,title,detail,extra,summary").eq("id", id).eq("user_id", userId).eq("source", "linkedin").maybeSingle();
   if (!job) return NextResponse.json({ error: "no such job" }, { status: 404 });
   const text = String(body.text || "");
+  // Where the user lives: field jobs whose territory doesn't cover it are hidden from the list.
+  const { data: settings } = await admin.from("mail_settings").select("home_location").eq("user_id", userId).maybeSingle();
+  const home = String(settings?.home_location || "");
   try {
     let lines: string[];
     let pay = "";
+    let fit = "";
     if (text.trim().length < 200) {
-      lines = ["- Couldn't open the job page; open it on LinkedIn for details."];
+      lines = job.summary ? [job.summary] : ["- Couldn't open the job page; open it on LinkedIn for details."];
+      if (home) fit = await jobTerritory(job.title, job.detail, home);
     } else {
-      const j = await enrichJob(job.title, job.detail, text);
+      const j = await enrichJob(job.title, job.detail, text, home);
       pay = j.pay;
+      fit = home ? j.territory : "";
       lines = [
         `- Area: ${j.area || "Not stated"}`,
         j.pay || job.extra ? `- Pay: ${j.pay || job.extra}` : "- Pay: not posted",
@@ -41,7 +47,7 @@ export async function POST(req: Request) {
     }
     await admin
       .from("mail_sweep_items")
-      .update({ summary: lines.join("\n"), ...(pay && !job.extra ? { extra: pay.slice(0, 200) } : {}) })
+      .update({ summary: lines.join("\n"), ...(fit ? { fit } : {}), ...(pay && !job.extra ? { extra: pay.slice(0, 200) } : {}) })
       .eq("id", id)
       .eq("user_id", userId);
     return NextResponse.json({ ok: true });
