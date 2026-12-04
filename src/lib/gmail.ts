@@ -208,7 +208,9 @@ type Rec = Item & {
 export type SweepResult = { email: string; moved: number; recorded: number; full: boolean; error?: string; preview?: Rec[] };
 
 /** Clear one account: the alert senders, then the user's own rules for it. dry = parse only, move nothing. */
-export async function sweepAccount(userId: string, email: string, sealed: string, dry = false): Promise<SweepResult> {
+export async function sweepAccount(userId: string, email: string, sealed: string, dry = false, testTrash = false): Promise<SweepResult> {
+  // testTrash (dry runs only): read what is already in Trash, to check the parsers on real mail.
+  const where = dry && testTrash ? "in:trash" : "in:inbox";
   const admin = createAdminClient();
   const token = await accessToken(sealed);
   const { data: keptRows } = await admin.from("gmail_kept").select("message_id").eq("user_id", userId).eq("email", email);
@@ -233,7 +235,7 @@ export async function sweepAccount(userId: string, email: string, sealed: string
 
   for (const src of SOURCES) {
     if (moved >= MAX_EMAILS) break;
-    for (const id of await listIds(token, `${src.q} in:inbox`, MAX_EMAILS)) {
+    for (const id of await listIds(token, `${src.q} ${where}`, dry && testTrash ? 8 : MAX_EMAILS)) {
       if (moved >= MAX_EMAILS) break;
       try {
         const m = await readMail(token, id);
@@ -264,9 +266,9 @@ export async function sweepAccount(userId: string, email: string, sealed: string
     if (moved >= MAX_EMAILS) break;
     if (rule.action !== "clear" && rule.action !== "summarize") continue;
     // Summaries cost a Claude call each: unread mail from the last 30 days only.
-    const q = `${senderQuery(rule.sender)} in:inbox${rule.action === "summarize" ? " is:unread newer_than:30d" : ""}`;
+    const q = `${senderQuery(rule.sender)} ${where}${rule.action === "summarize" && !testTrash ? " is:unread newer_than:30d" : ""}`;
     try {
-      for (const id of await listIds(token, q, MAX_EMAILS)) {
+      for (const id of await listIds(token, q, dry && testTrash ? 2 : MAX_EMAILS)) {
         if (moved >= MAX_EMAILS) break;
         const m = await readMail(token, id);
         if (m.messageId && kept.has(m.messageId)) continue;
@@ -302,7 +304,7 @@ export async function sweepAccount(userId: string, email: string, sealed: string
 }
 
 /** Every connected account, until the backlog is done or the time runs out. */
-export async function sweepAll(deadlineMs: number, dry = false): Promise<SweepResult[]> {
+export async function sweepAll(deadlineMs: number, dry = false, testTrash = false): Promise<SweepResult[]> {
   const admin = createAdminClient();
   const { data: accounts } = await admin.from("gmail_accounts").select("user_id,email,refresh_token");
   const out: SweepResult[] = [];
@@ -310,7 +312,7 @@ export async function sweepAll(deadlineMs: number, dry = false): Promise<SweepRe
     let total: SweepResult = { email: a.email, moved: 0, recorded: 0, full: false };
     try {
       do {
-        const r = await sweepAccount(a.user_id, a.email, a.refresh_token, dry);
+        const r = await sweepAccount(a.user_id, a.email, a.refresh_token, dry, testTrash);
         total = { ...r, moved: total.moved + r.moved, recorded: total.recorded + r.recorded };
         if (dry) break;
       } while (total.full && Date.now() < deadlineMs);
