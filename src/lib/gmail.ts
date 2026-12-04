@@ -106,10 +106,11 @@ function decodeEntities(s: string): string {
 /** HTML to text the way Outlook shows it: each link as "text <url>", blocks on their own lines. */
 export function htmlToText(html: string): string {
   let t = html.replace(/<(style|script|head|title)\b[\s\S]*?<\/\1>/gi, " ").replace(/<!--[\s\S]*?-->/g, " ");
-  t = t.replace(/<a\b[^>]*?href\s*=\s*["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi, (_, href, inner) => `${inner} <${decodeEntities(href)}>`);
+  t = t.replace(/<a\b[^>]*?href\s*=\s*["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi, (_, href, inner) => `${inner} ${decodeEntities(href)}`);
   t = t.replace(/<br\s*\/?>/gi, "\n").replace(/<\/(p|div|tr|li|h[1-6]|table|td|th)>/gi, "\n");
   t = t.replace(/<[^>]+>/g, " ");
-  t = decodeEntities(t);
+  // Links were parked in ... so stripping tags above did not take them too.
+  t = decodeEntities(t).replace(//g, "<").replace(//g, ">");
   return t.replace(/[ \t ]+/g, " ").replace(/(\r?\n\s*){3,}/g, "\n\n");
 }
 
