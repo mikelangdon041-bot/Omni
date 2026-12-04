@@ -203,13 +203,13 @@ function senderQuery(sender: string): string {
 
 type Rec = Item & {
   source: string; received: string; entry_id: string; message_id: string; count: number;
-  mailbox: string; sender?: string; summary?: string;
+  mailbox: string; sender?: string; summary?: string; unread: boolean;
 };
 
 export type SweepResult = { email: string; moved: number; recorded: number; full: boolean; error?: string; preview?: Rec[] };
 
 /** Clear one account: the alert senders, then the user's own rules for it. dry = parse only, move nothing. */
-export async function sweepAccount(userId: string, email: string, sealed: string, dry = false, testTrash = false): Promise<SweepResult> {
+export async function sweepAccount(userId: string, email: string, sealed: string, dry = false, testTrash = false, deadlineMs = Infinity): Promise<SweepResult> {
   // testTrash (dry runs only): read what is already in Trash, to check the parsers on real mail.
   const where = dry && testTrash ? "in:trash" : "in:inbox";
   const admin = createAdminClient();
@@ -227,17 +227,18 @@ export async function sweepAccount(userId: string, email: string, sealed: string
       const b = batch.get(key);
       if (b) {
         b.count++;
+        b.unread = b.unread || m.unread;
         if (m.received > b.received) Object.assign(b, { received: m.received, entry_id: "gmail:" + m.id, message_id: m.messageId });
       } else {
-        batch.set(key, { ...it, source, received: m.received, entry_id: "gmail:" + m.id, message_id: m.messageId, count: 1, mailbox: email, ...extra });
+        batch.set(key, { ...it, source, received: m.received, entry_id: "gmail:" + m.id, message_id: m.messageId, count: 1, mailbox: email, unread: m.unread, ...extra });
       }
     }
   };
 
   for (const src of SOURCES) {
-    if (moved >= MAX_EMAILS) break;
+    if (moved >= MAX_EMAILS || Date.now() > deadlineMs) break;
     for (const id of await listIds(token, `${src.q} ${where}`, dry && testTrash ? 8 : MAX_EMAILS)) {
-      if (moved >= MAX_EMAILS) break;
+      if (moved >= MAX_EMAILS || Date.now() > deadlineMs) break;
       try {
         const m = await readMail(token, id);
         if (m.messageId && kept.has(m.messageId)) continue;
@@ -264,13 +265,13 @@ export async function sweepAccount(userId: string, email: string, sealed: string
 
   const { data: rules } = await admin.from("mail_rules").select("sender,action").eq("user_id", userId).eq("mailbox", email);
   for (const rule of rules || []) {
-    if (moved >= MAX_EMAILS) break;
+    if (moved >= MAX_EMAILS || Date.now() > deadlineMs) break;
     if (rule.action !== "clear" && rule.action !== "summarize") continue;
     // Summaries cost a Claude call each: unread mail from the last 30 days only.
     const q = `${senderQuery(rule.sender)} ${where}${rule.action === "summarize" && !testTrash ? " is:unread newer_than:30d" : ""}`;
     try {
       for (const id of await listIds(token, q, dry && testTrash ? 2 : MAX_EMAILS)) {
-        if (moved >= MAX_EMAILS) break;
+        if (moved >= MAX_EMAILS || Date.now() > deadlineMs) break;
         const m = await readMail(token, id);
         if (m.messageId && kept.has(m.messageId)) continue;
         let summary = "";
@@ -305,15 +306,17 @@ export async function sweepAccount(userId: string, email: string, sealed: string
 }
 
 /** Every connected account, until the backlog is done or the time runs out. */
-export async function sweepAll(deadlineMs: number, dry = false, testTrash = false): Promise<SweepResult[]> {
+export async function sweepAll(deadlineMs: number, dry = false, testTrash = false, onlyUser = ""): Promise<SweepResult[]> {
   const admin = createAdminClient();
-  const { data: accounts } = await admin.from("gmail_accounts").select("user_id,email,refresh_token");
+  let aq = admin.from("gmail_accounts").select("user_id,email,refresh_token");
+  if (onlyUser) aq = aq.eq("user_id", onlyUser);
+  const { data: accounts } = await aq;
   const out: SweepResult[] = [];
   for (const a of accounts || []) {
     let total: SweepResult = { email: a.email, moved: 0, recorded: 0, full: false };
     try {
       do {
-        const r = await sweepAccount(a.user_id, a.email, a.refresh_token, dry, testTrash);
+        const r = await sweepAccount(a.user_id, a.email, a.refresh_token, dry, testTrash, deadlineMs);
         total = { ...r, moved: total.moved + r.moved, recorded: total.recorded + r.recorded };
         if (dry) break;
       } while (total.full && Date.now() < deadlineMs);

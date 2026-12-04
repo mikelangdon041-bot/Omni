@@ -1018,6 +1018,8 @@ function Invoke-Tool([string]$Name, $ToolArgs) {
   Get-Outlook
   switch ($Name) {
     'restore_mail' { return Tool-RestoreMail $ToolArgs }
+    # The page's Clear now button: the main loop runs the sweep as soon as this returns.
+    'sweep_now' { $script:lastSweep = [datetime]::MinValue; return @{ queued = $true } }
     'send_unsub_mail' { return Tool-SendUnsubMail $ToolArgs }
     'travel_remove' { return Tool-TravelRemove $ToolArgs }
     'sweep_preview' { return Tool-SweepPreview $ToolArgs }
@@ -1143,15 +1145,16 @@ function Invoke-Sweep {
           foreach ($it in $items) { $it.item_key = 'msg:' + $(if ($mid) { $mid } else { $m.EntryID }); $it.detail = $facts }
         }
         $received = To-Utc $m.ReceivedTime
+        $unr = [bool]$m.UnRead
         $inTrash = $m.Move($trash)
         $moved++
         foreach ($it in $items) {
           $key = $src.source + '|' + $it.item_key
           if ($batch.ContainsKey($key)) {
-            $b = $batch[$key]; $b.count++
+            $b = $batch[$key]; $b.count++; $b.unread = ($b.unread -or $unr)
             if ($received -gt $b.received) { $b.received = $received; $b.entry_id = $inTrash.EntryID; $b.message_id = $mid; $b.mailbox = $mbox }
           } else {
-            $it.source = $src.source; $it.received = $received; $it.entry_id = $inTrash.EntryID; $it.message_id = $mid; $it.count = 1; $it.mailbox = $mbox
+            $it.source = $src.source; $it.received = $received; $it.entry_id = $inTrash.EntryID; $it.message_id = $mid; $it.count = 1; $it.mailbox = $mbox; $it.unread = $unr
             $batch[$key] = $it
           }
         }
@@ -1195,13 +1198,14 @@ function Invoke-Sweep {
         $received = To-Utc $m.ReceivedTime
         $subject = Clean-Line ([string]$m.Subject)
         $from = [string]$m.SenderName
+        $unr = [bool]$m.UnRead
         $inTrash = $m.Move($rtrash)
         $moved++
         $key = 'msg:' + $(if ($mid) { $mid } else { $inTrash.EntryID })
         $kind = if ($rule.action -eq 'summarize') { 'summary' } else { 'cleared' }
         $batch[$kind + '|' + $key] = @{ source = $kind; item_key = $key; title = $(if ($subject) { $subject } else { '(no subject)' }); detail = $from
           extra = ''; url = ''; received = $received; entry_id = $inTrash.EntryID; message_id = $mid; count = 1
-          mailbox = [string]$rule.mailbox; sender = [string]$rule.sender; summary = $summary }
+          mailbox = [string]$rule.mailbox; sender = [string]$rule.sender; summary = $summary; unread = $unr }
       }
     } catch { Write-Log "sweep: a rule failed: $($_.Exception.Message)" }
   }

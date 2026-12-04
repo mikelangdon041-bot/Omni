@@ -15,7 +15,8 @@
 // Outlook id instead.
 
 import { createAdminClient } from "@/lib/supabase/admin";
-import { restoreGmail } from "@/lib/gmail";
+import { after } from "next/server";
+import { restoreGmail, sweepAll } from "@/lib/gmail";
 import { sha256 } from "./crypto";
 import { ToolError } from "./errors";
 import { checkTimeZone, fmtDateTime, fmtDay, fmtTime, parseWhen } from "./time";
@@ -452,9 +453,18 @@ export const PC_TOOLS = [
         source: { type: "string", enum: [...SOURCES], description: "Only one kind. Omit for all." },
         since: { type: "string", description: "Only items added to the list since this ISO date/time (for example, since yesterday's brief)." },
         limit: { type: "number", description: "Maximum entries, 1-500. Default 300." },
+        include_read: { type: "boolean", description: "Also list alerts and summaries whose emails the user had already read. Default false: only unread ones (everything from source cleared is always listed)." },
       },
     },
     annotations: { readOnlyHint: true, openWorldHint: false },
+  },
+  {
+    name: "clear_now",
+    title: "Clear my inboxes now",
+    description:
+      "Run the clearing straight away instead of waiting for the 15-minute pass: the PC clears the work mailbox and any Gmail on Outlook, and Omni clears the Gmail accounts connected to it directly. Returns at once; the lists update within about a minute.",
+    inputSchema: { type: "object", properties: {} },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   {
     name: "restore_cleared_mail",
@@ -507,6 +517,8 @@ async function listCleared(userId: string, args: Args, tz: string): Promise<Resu
     .order("last_received", { ascending: false })
     .limit(Math.min(500, Math.floor(limitRaw)));
   if (source) q = q.eq("source", source);
+  // Alerts and summaries the user had already read are cleared but not listed.
+  if (!bool(args, "include_read")) q = q.or("unread.eq.true,source.eq.cleared");
   const since = str(args, "since");
   if (since) {
     const t = new Date(since);
@@ -589,11 +601,29 @@ async function restoreCleared(userId: string, args: Args): Promise<Result> {
   };
 }
 
+async function clearNow(userId: string): Promise<Result> {
+  const admin = createAdminClient();
+  const { data: accounts } = await admin.from("gmail_accounts").select("email").eq("user_id", userId).eq("last_error", "");
+  const gmail = (accounts || []).map((a) => a.email);
+  // Gmail accounts connected to Omni: after the reply, within this route's time limit; the 15-minute pass finishes any backlog.
+  if (gmail.length) after(() => sweepAll(Date.now() + 45_000, false, false, userId).then(() => undefined));
+  let pc = "";
+  try {
+    await relay(userId, "sweep_now", {});
+    pc = "Your PC is clearing the work mailbox and the Gmail on Outlook now.";
+  } catch (e) {
+    pc = e instanceof ToolError ? `The PC couldn't start: ${e.message}` : "The PC couldn't be reached, so the work mailbox clears on its next pass.";
+  }
+  const lines = [pc, gmail.length ? `Omni is clearing ${gmail.join(", ")} now.` : "", "The lists update within about a minute."].filter(Boolean);
+  return { content: [{ type: "text", text: lines.join(" ") }], structuredContent: { pc, gmail } };
+}
+
 export async function callPcTool(userId: string, name: string, args: Args): Promise<Result> {
   try {
     const tz = checkTimeZone(typeof args?.timezone === "string" ? args.timezone : undefined);
     if (name === "list_cleared_mail") return await listCleared(userId, args || {}, tz);
     if (name === "restore_cleared_mail") return await restoreCleared(userId, args || {});
+    if (name === "clear_now") return await clearNow(userId);
     const shaped = shape(name, args || {});
     const data = name === "send_mail" ? await sendOnce(userId, shaped) : await relay(userId, name, shaped);
     return { content: [{ type: "text", text: format(name, data, shaped, tz) }] };
