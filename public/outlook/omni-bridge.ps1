@@ -1180,7 +1180,11 @@ function Invoke-Sweep {
       # only unread mail from the last 30 days. Clear rules take everything from the sender.
       $ritems = $rinbox.Items
       if ($rule.action -eq 'summarize') { $ritems = $ritems.Restrict("[ReceivedTime] >= '" + (Jet-Date ((Get-Date).AddDays(-30))) + "' AND [UnRead] = True") }   # unread ones only: read mail stays where it is
-      foreach ($m in $ritems.Restrict('@SQL=' + (Sender-Filter ([string]$rule.sender)))) {
+      # Newest first: a new rule on a sender with years of mail must reach today's
+      # unread ones on the first run, not after working through the archive.
+      $rset = $ritems.Restrict('@SQL=' + (Sender-Filter ([string]$rule.sender)))
+      $rset.Sort('[ReceivedTime]', $true)
+      foreach ($m in $rset) {
         $mid = ''
         try { $mid = [string]$m.PropertyAccessor.GetProperty($MSGID) } catch { }
         if ($mid -and $kept.ContainsKey($mid)) { continue }
