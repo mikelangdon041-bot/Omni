@@ -203,6 +203,9 @@ function render() {
     note.textContent = capturingLine();
   }
 
+  // Every sign-in failure says "sign in", whichever layer refused it.
+  show("sign-in-again", status.phase === "error" && /sign[- ]in/i.test(status.message || ""));
+
   const button = $("record");
   button.textContent = recording ? "Stop and write it up" : "Start recording";
   button.classList.toggle("stop", recording);
@@ -513,6 +516,15 @@ function minutes(id, fallback) {
   const value = Math.round(Number($(id).value));
   return Number.isFinite(value) && value > 0 ? value : fallback;
 }
+
+// Drops the stored session and goes to the sign-in form with the username
+// already filled in. Any unfinished recording stays in the banner above it,
+// and becomes sendable again the moment the sign-in works.
+$("sign-in-again").addEventListener("click", () => {
+  void invoke("sign_out", {
+    reason: "Sign in again, then press Send it to Omni to save the recording.",
+  });
+});
 
 $("sign-out").addEventListener("click", async () => {
   await invoke("sign_out");

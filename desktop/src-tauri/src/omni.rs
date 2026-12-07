@@ -140,7 +140,7 @@ impl Client {
                 .unwrap_or_else(|| format!("Request failed ({status})"));
             if status == reqwest::StatusCode::UNAUTHORIZED {
                 return Err(anyhow!(
-                    "Omni rejected the sign-in. Open Omni Recorder and sign in again."
+                    "Omni rejected the sign-in. Press Sign in again in Omni Recorder."
                 ));
             }
             return Err(anyhow!(detail));

@@ -904,18 +904,20 @@ async fn sign_in(app: AppHandle, username: String, password: String) -> Result<(
     Ok(())
 }
 
+/// `reason` is what the sign-in form says when it comes up: empty for a plain
+/// sign-out, the next step when this is "Sign in again" after a failure.
 #[tauri::command]
-fn sign_out(app: AppHandle) {
+fn sign_out(app: AppHandle, reason: Option<String>) {
     let username = {
         let state = app.state::<AppState>();
         let settings = state.settings.lock().unwrap();
         settings.username.clone()
     };
     auth::sign_out(&username);
-    set_status(&app, |s| {
+    set_status(&app, move |s| {
         s.signed_in = false;
         s.phase = Phase::Setup;
-        s.message = String::new();
+        s.message = reason.unwrap_or_default();
     });
 }
 
