@@ -58,7 +58,7 @@ export const MAILHUB_TOOLS = [
     name: "mail_checks",
     title: "Mail checks for the brief",
     description:
-      "For the morning brief, across all the user's mailboxes: payment problems (an autopay that failed, a declined card, an overdue bill; already confirmed, offers excluded), emails the user sent 3-21 days ago that no one has answered, and LinkedIn jobs first seen since a given time. Answers instantly from the PC's background checks.",
+      "For the morning brief, across all the user's mailboxes: payment problems (an autopay that failed, a declined card, an overdue bill; already confirmed, offers excluded), emails the user sent 3-21 days ago that no one has answered, LinkedIn jobs first seen since a given time, and how many cleared or summarized emails wait for review on the Cleared Mail page (show this count and its link in the brief whenever it is above zero; it keeps adding up until the user reviews them). Answers instantly from the PC's background checks.",
     inputSchema: {
       type: "object",
       properties: {
@@ -551,6 +551,8 @@ async function setMailRule(userId: string, args: Args): Promise<Result> {
   };
 }
 
+const CLEARED_MAIL_PAGE = "https://claude.ai/artifact/BKCD6MEsE6unBm6PKGjA4v";
+
 async function mailChecks(userId: string, args: Args): Promise<Result> {
   const days = args.payment_days === undefined ? 3 : Number(args.payment_days);
   if (!Number.isFinite(days) || days < 1) throw new ToolError("payment_days must be a positive number");
@@ -558,13 +560,14 @@ async function mailChecks(userId: string, args: Args): Promise<Result> {
   const jobsSince = jobsSinceIn ? new Date(jobsSinceIn) : new Date(Date.now() - 86400_000);
   if (Number.isNaN(jobsSince.getTime())) throw new ToolError("jobs_since must be an ISO date/time");
   const admin = createAdminClient();
-  const [pay, wait, jobs, bridge] = await Promise.all([
+  const [pay, wait, jobs, bridge, review] = await Promise.all([
     admin.from("mail_flags").select("mailbox,title,detail,who,at").eq("user_id", userId).eq("kind", "payment")
       .gte("at", new Date(Date.now() - days * 86400_000).toISOString()).order("at", { ascending: false }),
     admin.from("mail_flags").select("mailbox,title,detail,who,at,created_at").eq("user_id", userId).eq("kind", "waiting").order("at", { ascending: true }),
     admin.from("mail_sweep_items").select("id,title,detail,extra,url,first_received").eq("user_id", userId).eq("source", "linkedin")
       .gte("first_seen", jobsSince.toISOString()).order("first_received", { ascending: false }).limit(100),
     admin.from("outlook_bridges").select("last_seen").eq("user_id", userId).maybeSingle(),
+    admin.rpc("mail_review_pending", { p_user: userId }),
   ]);
   const payments = pay.data || [];
   const waiting = wait.data || [];
@@ -578,11 +581,21 @@ async function mailChecks(userId: string, args: Args): Promise<Result> {
   lines.push("");
   lines.push(newJobs.length ? `NEW LINKEDIN JOBS since ${jobsSince.toISOString().slice(0, 16).replace("T", " ")} UTC (${newJobs.length}):` : "No new LinkedIn jobs since then.");
   for (const j of newJobs) lines.push(`- ${j.title} | ${j.detail}${j.extra ? ` | ${j.extra}` : ""} | ${j.url}`);
+  // What Omni cleared or summarized that the user has not reviewed yet: it keeps
+  // adding up until they mark it seen (or bring it back) on the Cleared Mail page.
+  const pending = (review.data || { total: 0, counts: {}, top: [] }) as { total: number; counts: Record<string, number>; top: { title: string; line: string }[] };
+  lines.push("");
+  if (pending.total) {
+    const label: Record<string, string> = { cleared: "cleared", summary: "summarized", linkedin: "LinkedIn jobs", capitalone: "Capital One offers", slickdeals: "Slickdeals" };
+    const parts = Object.entries(pending.counts).sort((a, b) => b[1] - a[1]).map(([s, n]) => `${n} ${label[s] || s}`);
+    lines.push(`TO REVIEW on the Cleared Mail page (${CLEARED_MAIL_PAGE}): ${pending.total} waiting: ${parts.join(", ")}. Stays here until the user marks them seen there.`);
+    for (const s of pending.top) lines.push(`- ${s.title}${s.line ? `: ${s.line.replace(/^[-*]\s*/, "")}` : ""}`);
+  } else lines.push("Nothing cleared or summarized is waiting for review.");
   const seen = bridge.data?.last_seen ? Date.now() - new Date(bridge.data.last_seen).getTime() : Infinity;
   if (seen > 6 * 3600_000) lines.push("", "Note: the PC hasn't checked in for over 6 hours, so these checks may be out of date.");
   return {
     content: [{ type: "text", text: lines.join("\n") }],
-    structuredContent: { payments, waiting, new_jobs: newJobs },
+    structuredContent: { payments, waiting, new_jobs: newJobs, to_review: { ...pending, page: CLEARED_MAIL_PAGE } },
   };
 }
 

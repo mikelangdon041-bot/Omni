@@ -1220,11 +1220,52 @@ function Invoke-Sweep {
   if ($moved -ge $SWEEP_MAX_EMAILS) { $script:lastSweep = (Get-Date).AddMinutes(1 - $SWEEP_EVERY_MIN) }
 }
 
+# Morning and evening: a Windows notification of what is waiting on the Cleared
+# Mail page. The count is the page's own and keeps adding up until the user marks
+# items seen there; nothing waiting means no notification. A PC that was off at
+# the time catches up within four hours, then waits for the next one.
+$ReviewStamp = Join-Path $Dir 'review-notified.txt'
+$REVIEW_AT = @(8, 17)
+$REVIEW_PAGE = 'https://claude.ai/artifact/BKCD6MEsE6unBm6PKGjA4v'
+function Show-Toast([string]$Title, [string[]]$Lines, [string]$Url) {
+  $null = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
+  $null = [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime]
+  $esc = { param($s) [Security.SecurityElement]::Escape([string]$s) }
+  $body = ($Lines | Where-Object { $_ } | Select-Object -First 2 | ForEach-Object { '<text>' + (& $esc $_) + '</text>' }) -join ''
+  $xml = '<toast activationType="protocol" launch="' + (& $esc $Url) + '" duration="long"><visual><binding template="ToastGeneric"><text>' + (& $esc $Title) + '</text>' + $body + '</binding></visual>' +
+    '<actions><action content="Review" activationType="protocol" arguments="' + (& $esc $Url) + '"/></actions></toast>'
+  $doc = New-Object Windows.Data.Xml.Dom.XmlDocument
+  $doc.LoadXml($xml)
+  $app = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
+  [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($app).Show((New-Object Windows.UI.Notifications.ToastNotification $doc))
+}
+function Invoke-ReviewNotice([switch]$Force) {
+  $now = Get-Date
+  $slot = $null
+  foreach ($h in $REVIEW_AT) { $at = $now.Date.AddHours($h); if ($now -ge $at -and $now -lt $at.AddHours(4)) { $slot = $at } }
+  if (-not $slot -and -not $Force) { return }
+  $key = if ($slot) { $slot.ToString('yyyy-MM-dd HH') } else { 'forced' }
+  if (-not $Force) {
+    $last = ''; try { if (Test-Path $ReviewStamp) { $last = (Get-Content $ReviewStamp -Raw).Trim() } } catch { }
+    if ($last -eq $key) { return }
+    Set-Content $ReviewStamp $key -Encoding ASCII
+  }
+  $r = Invoke-Rpc 'mcp_bridge_review' @{ p_token = $script:cfg.token }
+  if (-not $r -or [int]$r.total -le 0) { return }
+  $label = @{ cleared = 'cleared'; summary = 'summarized'; linkedin = 'LinkedIn jobs'; capitalone = 'Capital One'; slickdeals = 'Slickdeals' }
+  $parts = @($r.counts.PSObject.Properties | Sort-Object { [int]$_.Value } -Descending | ForEach-Object { "$($_.Value) $(if ($label[$_.Name]) { $label[$_.Name] } else { $_.Name })" })
+  $lines = @($parts -join ', ')
+  $top = @($r.top | ForEach-Object { $_ })
+  if ($top.Count) { $lines += ([string]$top[0].title) }
+  Show-Toast "Mail to review: $($r.total)" $lines $REVIEW_PAGE
+  Write-Log "review notice: $($r.total) waiting"
+}
 Write-Log 'started'
 $note = 'ok'
 $failures = 0
 while ($true) {
   Stay-AwakeInMorning
+  try { Invoke-ReviewNotice } catch { Write-Log "review notice failed: $($_.Exception.Message)" }
   if (((Get-Date) - $script:lastSweep).TotalMinutes -ge $SWEEP_EVERY_MIN) {
     $script:lastSweep = Get-Date
     try { Invoke-Sweep } catch { Write-Log "sweep failed: $($_.Exception.Message)"; $script:ol = $null }
