@@ -405,6 +405,9 @@ async function listSenders(userId: string, args: Args): Promise<Result> {
   const ruleOf = new Map((rules || []).map((r) => [`${r.mailbox}|${r.sender}`, r.action as string]));
   const perBox = new Map<string, number>();
   const senders = ((data || []) as SenderRow[])
+    // A Gmail account's job alerts, Slickdeals and Capital One already have their
+    // own tabs (cleared and listed on their own), so they are never suggested here.
+    .filter((r) => !(r.mailbox.endsWith("@gmail.com") && isBuiltInAlert(r.sender)))
     .filter((r) => {
       const n = (perBox.get(r.mailbox) || 0) + 1;
       perBox.set(r.mailbox, n);
@@ -549,6 +552,12 @@ async function setMailRule(userId: string, args: Args): Promise<Result> {
     content: [{ type: "text", text: `From now on, email from ${sender} in ${mailbox} is ${what} within 15 minutes, and listed so any of it can be brought back.` }],
     structuredContent: { mailbox, sender, rule: action },
   };
+}
+
+// The senders behind the LinkedIn, Slickdeals and Capital One tabs (gmail.ts SOURCES).
+function isBuiltInAlert(sender: string): boolean {
+  const s = sender.toLowerCase();
+  return s === "jobalerts-noreply@linkedin.com" || s.endsWith("slickdeals.net") || s.includes("capitalone");
 }
 
 const CLEARED_MAIL_PAGE = "https://claude.ai/artifact/BKCD6MEsE6unBm6PKGjA4v";
