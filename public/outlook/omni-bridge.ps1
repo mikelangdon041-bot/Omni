@@ -1014,10 +1014,83 @@ function Add-Kept([string]$Mid) {
   ConvertTo-Json -InputObject @($h.Keys) | Set-Content $KeptPath -Encoding UTF8
 }
 
+# Search every mailbox on this PC for one email: Inbox, Sent, Archive, Deleted
+# Items / Trash and Junk / Spam, newest first, so "did it come, or was it
+# removed?" has one answer. Subject, sender and recipients everywhere; the body
+# too on the work (Exchange) mailbox, where that is fast. skip = Gmail accounts
+# Omni searches itself.
+function Find-Filter([string]$Query, [bool]$Body) {
+  $parts = @()
+  foreach ($t in [regex]::Matches($Query, '(\w+:)?("[^"]+"|\S+)')) {
+    $field = $t.Groups[1].Value.TrimEnd(':').ToLower()
+    $word = Dasl-Escape ($t.Groups[2].Value.Trim('"'))
+    if (-not $word -or $word -in @('AND', 'and')) { continue }
+    $like = "LIKE '%$word%'"
+    $from = "(""urn:schemas:httpmail:fromname"" $like OR ""http://schemas.microsoft.com/mapi/proptag/0x5D01001F"" $like OR ""urn:schemas:httpmail:fromemail"" $like)"
+    switch ($field) {
+      'from' { $parts += $from }
+      'to' { $parts += "(""urn:schemas:httpmail:displayto"" $like OR ""urn:schemas:httpmail:displaycc"" $like)" }
+      'subject' { $parts += "(""urn:schemas:httpmail:subject"" $like)" }
+      default {
+        $any = "(""urn:schemas:httpmail:subject"" $like OR ""urn:schemas:httpmail:fromname"" $like OR ""http://schemas.microsoft.com/mapi/proptag/0x5D01001F"" $like OR ""urn:schemas:httpmail:fromemail"" $like OR ""urn:schemas:httpmail:displayto"" $like"
+        if ($Body) { $any += " OR ""urn:schemas:httpmail:textdescription"" $like" }
+        $parts += $any + ')'
+      }
+    }
+  }
+  return ($parts -join ' AND ')
+}
+function Tool-FindMail($a) {
+  $query = ([string]$a.query).Trim()
+  if (-not $query) { throw 'Type something to search for.' }
+  $per = [int]$a.limit; if ($per -lt 1 -or $per -gt 40) { $per = 15 }
+  $skip = @($a.skip | ForEach-Object { ([string]$_).ToLower() })
+  $out = @()
+  for ($i = 1; $i -le $script:ns.Accounts.Count; $i++) {
+    $acct = $script:ns.Accounts.Item($i)
+    $mb = [string]$acct.SmtpAddress
+    if ($skip -contains $mb.ToLower()) { continue }
+    $store = $acct.DeliveryStore
+    $filter = Find-Filter $query ($acct.AccountType -eq 0)
+    if (-not $filter) { continue }
+    $folders = @()
+    foreach ($k in @(@(6, 'inbox'), @(5, 'sent'), @(3, 'deleted'), @(23, 'junk'))) { try { $folders += , @($store.GetDefaultFolder($k[0]), $k[1]) } catch { } }
+    try { foreach ($rf in $store.GetRootFolder().Folders) { if ($rf.Name -eq 'Archive') { $folders += , @($rf, 'archive') } } } catch { }
+    $seen = @{}
+    foreach ($pair in $folders) {
+      $fd = $pair[0]
+      try {
+        $items = $fd.Items.Restrict('@SQL=' + $filter)
+        $items.Sort('[ReceivedTime]', $true)
+        $n = 0
+        $m = $items.GetFirst()
+        while ($m -and $n -lt $per) {
+          if ($m.Class -eq 43) {
+            $mid = ''; try { $mid = [string]$m.PropertyAccessor.GetProperty($MSGID) } catch { }
+            $key = if ($mid) { $mid } else { $m.EntryID }
+            if (-not $seen.ContainsKey($key)) {
+              $seen[$key] = 1
+              $prev = ''; try { $prev = (([string]$m.Body) -replace '\s+', ' ').Trim() } catch { }
+              if ($prev.Length -gt 160) { $prev = $prev.Substring(0, 160) }
+              $atts = 0; try { $atts = $m.Attachments.Count } catch { }
+              $out += [ordered]@{ mailbox = $mb; folder = $fd.Name; kind = $pair[1]; subject = [string]$m.Subject; from_name = [string]$m.SenderName
+                from_email = (Smtp-Of $m); received_utc = (To-Utc $m.ReceivedTime); message_id = $mid; entry_id = $m.EntryID
+                attachments = $atts; unread = [bool]$m.UnRead; preview = $prev }
+              $n++
+            }
+          }
+          $m = $items.GetNext()
+        }
+      } catch { Write-Log "find: a folder failed in one mailbox: $($_.Exception.Message)" }
+    }
+  }
+  return @{ results = @($out) }
+}
 function Invoke-Tool([string]$Name, $ToolArgs) {
   Get-Outlook
   switch ($Name) {
     'restore_mail' { return Tool-RestoreMail $ToolArgs }
+    'find_mail' { return Tool-FindMail $ToolArgs }
     # The page's Clear now button: the main loop runs the sweep as soon as this returns.
     'sweep_now' { $script:lastSweep = [datetime]::MinValue; return @{ queued = $true } }
     'send_unsub_mail' { return Tool-SendUnsubMail $ToolArgs }

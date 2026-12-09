@@ -359,3 +359,41 @@ export async function restoreGmail(userId: string, email: string, gmailId: strin
   if (messageId) await admin.from("gmail_kept").upsert({ user_id: userId, email, message_id: messageId });
   return { already: false };
 }
+
+// ---- search ---------------------------------------------------------------------
+
+export type Found = {
+  mailbox: string; folder: string; kind: string; subject: string; from_name: string; from_email: string;
+  received_utc: string; message_id: string; gmail_id: string; attachments: number; unread: boolean; preview: string; link: string;
+};
+
+/** Search one connected Gmail account everywhere (Inbox, archived, Sent, Trash, Spam), newest first. */
+export async function findGmail(email: string, sealed: string, query: string, max = 15): Promise<Found[]> {
+  const token = await accessToken(sealed);
+  const j = (await gfetch(token, `/messages?maxResults=${max}&includeSpamTrash=true&q=${encodeURIComponent(query)}`)) as { messages?: { id: string }[] };
+  const ids = (j.messages || []).map((m) => m.id);
+  const out = await Promise.all(ids.map(async (id) => {
+    const m = (await gfetch(token, `/messages/${id}?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Message-ID`)) as {
+      id: string; internalDate?: string; labelIds?: string[]; snippet?: string; payload: Part & { parts?: Part[] };
+    };
+    const labels = m.labelIds || [];
+    const from = header(m.payload, "from");
+    const addr = (from.match(/<([^>]+)>/)?.[1] || from).trim().toLowerCase();
+    const [folder, kind] = labels.includes("TRASH") ? ["Trash", "deleted"] : labels.includes("SPAM") ? ["Spam", "junk"]
+      : labels.includes("INBOX") ? ["Inbox", "inbox"] : labels.includes("SENT") ? ["Sent", "sent"] : ["Archived", "archive"];
+    return {
+      mailbox: email, folder, kind,
+      subject: header(m.payload, "subject"),
+      from_name: from.replace(/<[^>]+>/, "").replace(/"/g, "").trim() || addr,
+      from_email: addr,
+      received_utc: new Date(Number(m.internalDate || 0)).toISOString(),
+      message_id: header(m.payload, "message-id"),
+      gmail_id: m.id,
+      attachments: 0,
+      unread: labels.includes("UNREAD"),
+      preview: decodeEntities(m.snippet || "").slice(0, 160),
+      link: `https://mail.google.com/mail/u/?authuser=${encodeURIComponent(email)}#all/${m.id}`,
+    } satisfies Found;
+  }));
+  return out;
+}

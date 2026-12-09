@@ -16,7 +16,7 @@
 
 import { createAdminClient } from "@/lib/supabase/admin";
 import { after } from "next/server";
-import { restoreGmail, sweepAll } from "@/lib/gmail";
+import { findGmail, restoreGmail, sweepAll, type Found } from "@/lib/gmail";
 import { sha256 } from "./crypto";
 import { ToolError } from "./errors";
 import { checkTimeZone, fmtDateTime, fmtDay, fmtTime, parseWhen } from "./time";
@@ -481,6 +481,32 @@ export const PC_TOOLS = [
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   {
+    name: "find_mail",
+    title: "Find an email in every mailbox",
+    description:
+      "Search every mailbox the user has (work Outlook, iCloud, every Gmail) in every folder, including Trash / Deleted Items, Spam / Junk and archived mail, to answer 'did this email come, and where is it now?'. Words match subject, sender and recipients (and the body in the work mailbox and Gmail); from:, to:, subject: narrow a word. Newest first. An email in Trash can be brought back with restore_found_mail.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "What to look for, e.g. residence inn, from:marriott, subject:receipt." },
+        limit: { type: "number", description: "Most results per mailbox, 1-40. Default 15." },
+      },
+      required: ["query"],
+    },
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  },
+  {
+    name: "restore_found_mail",
+    title: "Bring a found email back to the Inbox",
+    description: "Move one find_mail result that is in Trash / Deleted Items back to the Inbox. Pass its mailbox, message_id, and entry_id or gmail_id. Only when the user asked.",
+    inputSchema: {
+      type: "object",
+      properties: { mailbox: { type: "string" }, message_id: { type: "string" }, entry_id: { type: "string" }, gmail_id: { type: "string" } },
+      required: ["mailbox"],
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
     name: "restore_cleared_mail",
     title: "Bring a cleared email back",
     description:
@@ -630,6 +656,43 @@ async function markSeen(userId: string, args: Args): Promise<Result> {
   return { content: [{ type: "text", text: `Marked ${n} item${n === 1 ? "" : "s"} seen.` }], structuredContent: { marked: n } };
 }
 
+async function findMail(userId: string, args: Args): Promise<Result> {
+  const query = (str(args, "query") || "").trim().slice(0, 200);
+  if (!query) throw new ToolError("Type something to search for.");
+  const limit = Math.min(40, Math.max(1, Math.floor(Number(args.limit) || 15)));
+  const admin = createAdminClient();
+  const { data: accounts } = await admin.from("gmail_accounts").select("email,refresh_token").eq("user_id", userId).eq("last_error", "");
+  const gmail = accounts || [];
+  const notes: string[] = [];
+  const [pc, ...direct] = await Promise.all([
+    relay(userId, "find_mail", { query, limit, skip: gmail.map((a) => a.email) })
+      .then((d) => ((d.results as Found[] | undefined) || []).map((r) => ({ ...r, gmail_id: "", link: "" })))
+      .catch((e) => { notes.push(e instanceof ToolError ? e.message : "The PC didn't answer, so Outlook mailboxes weren't searched."); return [] as Found[]; }),
+    ...gmail.map((a) => findGmail(a.email, a.refresh_token, query, limit).catch(() => { notes.push(`Couldn't search ${a.email}.`); return [] as Found[]; })),
+  ]);
+  const results = [...pc, ...direct.flat()].sort((a, b) => (b.received_utc || "").localeCompare(a.received_utc || ""));
+  const lines = results.slice(0, 60).map((r) => `- ${r.received_utc.slice(0, 10)} | ${r.mailbox} / ${r.folder} | ${r.from_name} | ${r.subject}`);
+  return {
+    content: [{ type: "text", text: [`${results.length} found for "${query}".`, ...lines, ...notes].join("\n") }],
+    structuredContent: { query, results, notes },
+  };
+}
+
+async function restoreFound(userId: string, args: Args): Promise<Result> {
+  const mailbox = str(args, "mailbox") || "";
+  const messageId = str(args, "message_id") || "";
+  const gmailId = str(args, "gmail_id") || "";
+  if (!mailbox) throw new ToolError("Which mailbox?");
+  let data: Record<string, unknown> | null = null;
+  if (gmailId) {
+    data = await restoreGmail(userId, mailbox, gmailId, messageId).catch((e) => { throw new ToolError((e as Error).message); });
+    if (!data) throw new ToolError("That Gmail account is no longer connected to Omni; connect it again to bring this back.");
+  } else {
+    data = await relay(userId, "restore_mail", { mailbox, message_id: messageId, entry_id: str(args, "entry_id") || "" });
+  }
+  const already = !!data.already;
+  return { content: [{ type: "text", text: already ? "Already in the Inbox." : "Moved back to the Inbox." }], structuredContent: { restored: true, already } };
+}
 async function clearNow(userId: string): Promise<Result> {
   const admin = createAdminClient();
   const { data: accounts } = await admin.from("gmail_accounts").select("email").eq("user_id", userId).eq("last_error", "");
@@ -654,6 +717,8 @@ export async function callPcTool(userId: string, name: string, args: Args): Prom
     if (name === "restore_cleared_mail") return await restoreCleared(userId, args || {});
     if (name === "clear_now") return await clearNow(userId);
     if (name === "mark_cleared_seen") return await markSeen(userId, args || {});
+    if (name === "find_mail") return await findMail(userId, args || {});
+    if (name === "restore_found_mail") return await restoreFound(userId, args || {});
     const shaped = shape(name, args || {});
     const data = name === "send_mail" ? await sendOnce(userId, shaped) : await relay(userId, name, shaped);
     return { content: [{ type: "text", text: format(name, data, shaped, tz) }] };
