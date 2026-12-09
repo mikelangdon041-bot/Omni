@@ -329,7 +329,38 @@ export async function sweepAll(deadlineMs: number, dry = false, testTrash = fals
     }
     out.push(total);
   }
+  // New LinkedIn jobs get their territory check here, so ones outside the user's
+  // territory are hidden even while the PC is off. The PC still adds the job's
+  // details (pay, area, company) from LinkedIn when it is next on.
+  if (!dry) {
+    for (const userId of [...new Set((accounts || []).map((a) => a.user_id as string))]) {
+      await checkNewJobs(userId, deadlineMs).catch((e) => console.error(`[gmail] territory check failed: ${(e as Error).message.slice(0, 120)}`));
+    }
+  }
   return out;
+}
+
+/** Territory for LinkedIn jobs that have none yet, from the title and listing line. */
+export async function checkNewJobs(userId: string, deadlineMs = Infinity): Promise<number> {
+  const admin = createAdminClient();
+  const { data: settings } = await admin.from("mail_settings").select("home_location").eq("user_id", userId).maybeSingle();
+  const home = String(settings?.home_location || "");
+  if (!home) return 0;
+  const { data: jobs } = await admin.from("mail_sweep_items").select("id,title,detail").eq("user_id", userId).eq("source", "linkedin").eq("fit", "")
+    .gte("last_received", new Date(Date.now() - 21 * 86400_000).toISOString()).order("first_seen", { ascending: false }).limit(40);
+  // Imported here: mailhub imports the PC relay, which imports this file.
+  const { jobTerritory } = await import("@/lib/mcp/mailhub");
+  let n = 0;
+  const list = jobs || [];
+  for (let i = 0; i < list.length && Date.now() < deadlineMs - 5000; i += 5) {
+    await Promise.all(list.slice(i, i + 5).map(async (j) => {
+      const fit = await jobTerritory(j.title, j.detail, home).catch(() => "");
+      if (!fit) return;
+      await admin.from("mail_sweep_items").update({ fit }).eq("id", j.id).eq("user_id", userId).eq("fit", "");
+      n++;
+    }));
+  }
+  return n;
 }
 
 /** Back to Inbox for an email this account's Trash holds, found by Gmail id or Message-ID. */
