@@ -15,10 +15,14 @@ import {
   FileAudio,
   FolderKanban,
   Plus,
+  Search,
   Settings2,
   Trash2,
   Undo2,
+  X,
 } from "lucide-react";
+import { MeetingSearchResults } from "@/components/meetingprep/MeetingSearch";
+import { searchMeetings } from "@/lib/meetingprep/search";
 import { ModuleHero } from "@/components/ui/ModuleHero";
 import { useChatScope } from "@/components/chat/ChatScope";
 import { listContext } from "@/lib/chat/context";
@@ -102,6 +106,10 @@ export default function MeetingPrepPage() {
 
   const [showSettings, setShowSettings] = useState(false);
   const [creating, setCreating] = useState(false);
+  // Search every meeting's transcript and notes for what was discussed.
+  const [query, setQuery] = useState("");
+  const hits = useMemo(() => searchMeetings(meetings, query), [meetings, query]);
+  const searching = query.trim().length > 0;
 
   const { upcoming, past } = useMemo(() => {
     const upcoming: MpMeeting[] = [];
@@ -221,7 +229,42 @@ export default function MeetingPrepPage() {
         </button>
       )}
 
-      {loading ? (
+      {meetings.length > 0 && (
+        <div className="relative mb-6">
+          <Search
+            size={16}
+            className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-muted"
+          />
+          <input
+            type="search"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") setQuery("");
+            }}
+            placeholder="Search notes and transcripts for something that was discussed…"
+            aria-label="Search meetings"
+            className="w-full rounded-xl border border-border bg-surface py-2.5 pl-9 pr-9 text-sm outline-none transition focus:border-[var(--accent)] [&::-webkit-search-cancel-button]:hidden"
+          />
+          {searching && (
+            <button
+              className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-1 text-muted hover:text-ink"
+              aria-label="Clear search"
+              onClick={() => setQuery("")}
+            >
+              <X size={15} />
+            </button>
+          )}
+        </div>
+      )}
+
+      {searching ? (
+        <MeetingSearchResults
+          query={query}
+          hits={hits}
+          onOpen={(id, tab) => router.push(`/meeting-prep/${id}?tab=${tab}`)}
+        />
+      ) : loading ? (
         <p className="py-16 text-center text-sm text-muted">Loading…</p>
       ) : meetings.length === 0 ? (
         <EmptyState
