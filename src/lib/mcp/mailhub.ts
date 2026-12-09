@@ -175,6 +175,25 @@ export async function enrichJob(title: string, detail: string, page: string, hom
   return { area: j.area || "", pay: j.pay || "", where: j.where || "", company: j.company || "", territory: j.territory || "not stated" };
 }
 
+/**
+ * LinkedIn turns away servers (and Claude's web fetch), so with the PC off the
+ * job is looked up on the open web instead: the company's careers site or a job
+ * board usually carries the same posting. Returns what was found as text for
+ * enrichJob to read, or "" when the posting wasn't found.
+ */
+export async function searchJobText(title: string, detail: string): Promise<string> {
+  const res = await anthropic().messages.create({
+    model: process.env.ANTHROPIC_SEARCH_MODEL || "claude-sonnet-5-5",
+    max_tokens: 1200,
+    tools: [{ type: "web_search_20250305", name: "web_search", max_uses: 3 }],
+    messages: [{
+      role: "user",
+      content: `Job: ${title}\nListed on LinkedIn as: ${detail}\n\nSearch the web for this exact job posting (the company's careers site or a job board other than LinkedIn). If you find it, write what the posting says: therapeutic or disease area and products, pay as posted, location / territory / remote and travel, and one line on what the company does. If you cannot find this posting, reply with exactly NOT FOUND.`,
+    }],
+  });
+  const out = res.content.flatMap((b) => (b.type === "text" ? [b.text] : [])).join("").trim();
+  return !out || /^NOT FOUND/i.test(out) ? "" : out;
+}
 const PAYMENT_SCHEMA = {
   type: "object",
   additionalProperties: false,

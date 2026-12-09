@@ -360,7 +360,37 @@ export async function checkNewJobs(userId: string, deadlineMs = Infinity): Promi
       n++;
     }));
   }
+  await fillJobDetails(userId, home, deadlineMs).catch((e) => console.error(`[gmail] job details failed: ${(e as Error).message.slice(0, 120)}`));
   return n;
+}
+
+/**
+ * Details (area, pay, where, company) for jobs the user would see, found on the
+ * open web, so they don't wait for the PC. Jobs outside the territory are hidden
+ * and skipped. A posting the search can't find is left for the PC.
+ */
+async function fillJobDetails(userId: string, home: string, deadlineMs: number): Promise<void> {
+  const admin = createAdminClient();
+  const { data: jobs } = await admin.from("mail_sweep_items").select("id,title,detail,extra").eq("user_id", userId).eq("source", "linkedin")
+    .eq("summary", "").in("fit", ["in", "not stated"]).is("seen_at", null).is("web_checked_at", null)
+    .gte("last_received", new Date(Date.now() - 21 * 86400_000).toISOString()).order("first_seen", { ascending: false }).limit(8);
+  const { searchJobText, enrichJob } = await import("@/lib/mcp/mailhub");
+  for (const job of jobs || []) {
+    if (Date.now() > deadlineMs - 40_000) break;
+    const found = await searchJobText(job.title, job.detail).catch(() => "");
+    await admin.from("mail_sweep_items").update({ web_checked_at: new Date().toISOString() }).eq("id", job.id).eq("user_id", userId);
+    if (!found) continue;
+    const j = await enrichJob(job.title, job.detail, found, home);
+    const lines = [
+      `- Area: ${j.area || "Not stated"}`,
+      j.pay || job.extra ? `- Pay: ${j.pay || job.extra}` : "- Pay: not posted",
+      j.where ? `- Where: ${j.where}` : "",
+      j.company ? `- Company: ${j.company}` : "",
+    ].filter(Boolean);
+    await admin.from("mail_sweep_items")
+      .update({ summary: lines.join("\n"), fit: j.territory, ...(j.pay && !job.extra ? { extra: j.pay.slice(0, 200) } : {}) })
+      .eq("id", job.id).eq("user_id", userId).eq("summary", "");
+  }
 }
 
 /** Back to Inbox for an email this account's Trash holds, found by Gmail id or Message-ID. */
