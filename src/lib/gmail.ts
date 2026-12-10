@@ -173,14 +173,17 @@ export function parseLinkedIn(m: { subject: string; text: string }): Item[] {
     const extra = /^\$[\d,.]+K?/.test(lines[i + 2] || "") ? lines[i + 2] : "";
     jobs.push({ item_key: id, title, detail, extra, url: `https://www.linkedin.com/jobs/view/${id}/` });
   }
-  // LinkedIn's recommended jobs (jobs-noreply): "Title", "Company", "Location", then "View job: <url>".
-  for (let i = 3; i < lines.length; i++) {
-    const mm = lines[i].match(/^View job:?\s*(?:\S*\/jobs\/view\/|\[JOB )(\d+)/i);
+  // LinkedIn's recommended jobs (jobs-noreply). As HTML each card is "Title", "Company · Place", then the
+  // card's link on its own line; as plain text "Title", "Company", "Place", then "View job: <url>".
+  for (let i = 2; i < lines.length; i++) {
+    const mm = lines[i].match(/^(?:View job:?\s*)?(?:\S*\/jobs\/view\/|\[JOB )(\d+)/i);
     if (!mm || seen.has(mm[1])) continue;
-    const [title, company, place] = [lines[i - 3], lines[i - 2], lines[i - 1]];
-    if (!title || /^(https?:|-{3,}|View )/i.test(title)) continue;
+    const dot = lines[i - 1].includes(" · ");
+    const title = dot ? lines[i - 2] : lines[i - 3] || "";
+    const detail = dot ? lines[i - 1].replace(/ · /g, " - ") : [lines[i - 2], lines[i - 1]].filter(Boolean).join(" - ");
+    if (!title || /^(https?:|-{3,}|View |\[JOB )/i.test(title) || title.includes(" · ")) continue;
     seen.add(mm[1]);
-    jobs.push({ item_key: mm[1], title, detail: [company, place].filter(Boolean).join(" - "), extra: "", url: `https://www.linkedin.com/jobs/view/${mm[1]}/` });
+    jobs.push({ item_key: mm[1], title, detail, extra: "", url: `https://www.linkedin.com/jobs/view/${mm[1]}/` });
   }
   return jobs.length ? jobs : [subjectItem(m)];
 }

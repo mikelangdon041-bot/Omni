@@ -943,16 +943,19 @@ function Parse-LinkedIn($m) {
     if ($i + 2 -lt $lines.Count -and $lines[$i + 2] -match '^\$[\d,.]+K?') { $extra = $lines[$i + 2] }
     $jobs += @{ item_key = $id; title = $title; detail = $detail; extra = $extra; url = "https://www.linkedin.com/jobs/view/$id/" }
   }
-  # LinkedIn's recommended jobs (jobs-noreply): Title, Company, Location, then "View job: <url>".
-  for ($i = 3; $i -lt $lines.Count; $i++) {
-    $mm = [regex]::Match($lines[$i], '^View job:?\s*(?:\S*/jobs/view/|\[JOB )(\d+)', 'IgnoreCase')
+  # LinkedIn's recommended jobs (jobs-noreply). As HTML each card is Title, "Company - Place", then the
+  # card's link on its own line; as plain text Title, Company, Place, then "View job: <url>".
+  for ($i = 2; $i -lt $lines.Count; $i++) {
+    $mm = [regex]::Match($lines[$i], '^(?:View job:?\s*)?(?:\S*/jobs/view/|\[JOB )(\d+)', 'IgnoreCase')
     if (-not $mm.Success) { continue }
     $id = $mm.Groups[1].Value
     if ($seen.ContainsKey($id)) { continue }
-    $title = $lines[$i - 3]
-    if (-not $title -or $title -match '^(https?:|-{3,}|View )') { continue }
+    $dot = $lines[$i - 1] -match ' \u00B7 '
+    if ($dot) { $title = $lines[$i - 2]; $detail = $lines[$i - 1] -replace ' \u00B7 ', ' - ' }
+    elseif ($i -ge 3) { $title = $lines[$i - 3]; $detail = (@($lines[$i - 2], $lines[$i - 1]) | Where-Object { $_ }) -join ' - ' }
+    else { continue }
+    if (-not $title -or $title -match '^(https?:|-{3,}|View |\[JOB )' -or $title -match ' \u00B7 ') { continue }
     $seen[$id] = $true
-    $detail = (@($lines[$i - 2], $lines[$i - 1]) | Where-Object { $_ }) -join ' - '
     $jobs += @{ item_key = $id; title = $title; detail = $detail; extra = ''; url = "https://www.linkedin.com/jobs/view/$id/" }
   }
   if (-not $jobs.Count) { $jobs += Subject-Item $m }
