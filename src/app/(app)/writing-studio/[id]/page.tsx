@@ -540,7 +540,11 @@ export default function WriterDocPage() {
   // scannable.
   const canGreet = isEmail || doc.doc_type === "message";
 
+  // A dropped file or pasted screenshot counts: its transcription goes to the
+  // writer as source material, so a box holding only that is enough to write
+  // from. Leaving it out greyed the button with a file sitting right there.
   const hasIntake =
+    ctx.attachments.some((a) => !!a.text?.trim()) ||
     !!inputPlain.trim() ||
     !!notesPlain.trim() ||
     !!ctx.ask.trim() ||
