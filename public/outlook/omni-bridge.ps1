@@ -562,7 +562,7 @@ function Tool-CreateEvent($a) {
 # the email moves to that mailbox's Trash. restore_mail moves one back.
 # Only the extracted line is sent, never the body.
 $SWEEP_SOURCES = @(
-  @{ source = 'linkedin'; filter = '"urn:schemas:httpmail:fromemail" = ''jobalerts-noreply@linkedin.com''' },
+  @{ source = 'linkedin'; filter = '"urn:schemas:httpmail:fromemail" = ''jobalerts-noreply@linkedin.com'' OR "urn:schemas:httpmail:fromemail" = ''jobs-noreply@linkedin.com''' },
   @{ source = 'slickdeals'; filter = '"urn:schemas:httpmail:fromemail" LIKE ''%slickdeals.net''' },
   @{ source = 'capitalone'; filter = '"urn:schemas:httpmail:fromemail" LIKE ''%capitalone%''' }
 )

@@ -576,7 +576,7 @@ async function setMailRule(userId: string, args: Args): Promise<Result> {
 // The senders behind the LinkedIn, Slickdeals and Capital One tabs (gmail.ts SOURCES).
 function isBuiltInAlert(sender: string): boolean {
   const s = sender.toLowerCase();
-  return s === "jobalerts-noreply@linkedin.com" || s.endsWith("slickdeals.net") || s.includes("capitalone");
+  return s === "jobalerts-noreply@linkedin.com" || s === "jobs-noreply@linkedin.com" || s.endsWith("slickdeals.net") || s.includes("capitalone");
 }
 
 const CLEARED_MAIL_PAGE = "https://claude.ai/artifact/BKCD6MEsE6unBm6PKGjA4v";

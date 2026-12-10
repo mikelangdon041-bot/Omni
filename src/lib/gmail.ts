@@ -189,7 +189,8 @@ function bodyText(text: string): string {
 }
 
 const SOURCES = [
-  { source: "linkedin", q: "from:jobalerts-noreply@linkedin.com" },
+  // Saved-search alerts and LinkedIn's own recommended jobs: same job cards, same tab.
+  { source: "linkedin", q: "{from:jobalerts-noreply@linkedin.com from:jobs-noreply@linkedin.com}" },
   { source: "slickdeals", q: "from:slickdeals.net" },
   { source: "capitalone", q: "from:capitalone" },
 ] as const;
