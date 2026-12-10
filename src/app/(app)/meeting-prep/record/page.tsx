@@ -60,10 +60,10 @@ export default function RecordMeetingPage() {
         },
       });
       if (!meeting) throw new Error("Could not save the meeting");
-      // Land on the Debrief tab, where the follow-ups can be pushed to the
-      // to-do list and the meeting logged to Territory.
+      // Land on the Notes tab, where the notes are, the follow-ups can be
+      // pushed to the to-do list and the meeting logged to Territory.
       try {
-        localStorage.setItem(`mp-tab:${meeting.id}`, "Debrief");
+        localStorage.setItem(`mp-tab:${meeting.id}`, "Notes");
       } catch {
         // Tab memory is a nicety, not a requirement.
       }

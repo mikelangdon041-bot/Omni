@@ -18,7 +18,7 @@ export interface SearchHit {
   // Total matching lines, so the card can say "+4 more" past the snippets.
   lineCount: number;
   // Where to land when the hit is opened: Debrief for anything that was said.
-  tab: "Debrief" | "Setup";
+  tab: "Notes" | "Debrief" | "Setup";
 }
 
 // Words, with "quoted phrases" kept whole. Every term has to appear somewhere
@@ -140,12 +140,14 @@ export function searchMeetings(meetings: MpMeeting[], query: string): SearchHit[
       seen.add(key);
       snippets.push({ field: l.field, text: clip(l.line, terms) });
     }
+    // Notes and follow-ups live on Notes; the transcript is shown on Debrief.
+    const inNotes = matching.some((l) => l.field === "Notes" || l.field === "Follow-ups");
     const said = matching.some((l) => l.field !== "Meeting");
     hits.push({
       meeting,
       snippets,
       lineCount: new Set(matching.map((l) => l.folded)).size,
-      tab: said ? "Debrief" : "Setup",
+      tab: inNotes ? "Notes" : said ? "Debrief" : "Setup",
       score: Math.max(...matching.map((l) => l.n)),
       when: +new Date(meeting.held_at || meeting.date || meeting.updated_at || 0),
     });

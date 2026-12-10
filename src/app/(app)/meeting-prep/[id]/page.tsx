@@ -41,7 +41,9 @@ import { usePersistedState } from "@/lib/usePersistedState";
 // Plain names. "Grill me" was cute and told you nothing about what the tab
 // does; "Practice" does. The stored per-meeting tab falls back to Setup when
 // a name changes, which is the right behaviour for a rename.
-const TABS = ["Setup", "Brief", "Reading", "Questions", "Practice", "Debrief"] as const;
+// Notes is its own tab: what came out of the meeting, apart from the form
+// you fill in about it. An upload lands there directly.
+const TABS = ["Setup", "Brief", "Reading", "Questions", "Practice", "Debrief", "Notes"] as const;
 type Tab = (typeof TABS)[number];
 
 // The subject line of the session, pinned above the tabs. Click it to change
@@ -495,7 +497,18 @@ export default function MeetingPage() {
         <QuestionsTab m={meeting} save={save} flush={flush} saveState={saveState} />
       )}
       {tab === "Practice" && <GrillTab m={meeting} save={save} flush={flush} />}
-      {tab === "Debrief" && <DebriefTab m={meeting} save={save} userId={userId} />}
+      {/* One element for both tabs, so it stays mounted across the switch and a
+          write-up in progress keeps its progress bar. */}
+      {(tab === "Debrief" || tab === "Notes") && (
+        <DebriefTab
+          m={meeting}
+          save={save}
+          userId={userId}
+          view={tab === "Notes" ? "notes" : "capture"}
+          onShowNotes={() => setTab("Notes")}
+          onShowCapture={() => setTab("Debrief")}
+        />
+      )}
 
       <AddMaterialModal
         open={material.open}

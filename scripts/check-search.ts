@@ -48,7 +48,12 @@ ok(long.length < 240 && long.includes("budget freeze") && long.startsWith("…")
 
 ok(searchMeetings(meetings, '"prior auth"').map((h) => h.meeting.id).join() === "a", "phrase search");
 ok(searchMeetings(meetings, "perez")[0]?.meeting.id === "a" && searchMeetings(meetings, "perez")[0].tab === "Setup", "accent-insensitive title match opens Setup");
-ok(searchMeetings(meetings, "q3")[0]?.tab === "Debrief", "said-in-meeting match opens Debrief");
+{
+  const q3 = searchMeetings(meetings, "q3");
+  ok(q3.find((h) => h.meeting.id === "b")?.tab === "Notes", "match in the notes opens Notes");
+  ok(q3.find((h) => h.meeting.id === "a")?.tab === "Debrief", "match only in the transcript opens Debrief");
+  ok(searchMeetings(meetings, "formulary").find((h) => h.meeting.id === "b")?.tab === "Notes", "match in a follow-up opens Notes");
+}
 ok(searchMeetings(meetings, "budget zebra").length === 0, "every word required");
 ok(searchMeetings(meetings, "   ").length === 0, "blank query finds nothing");
 

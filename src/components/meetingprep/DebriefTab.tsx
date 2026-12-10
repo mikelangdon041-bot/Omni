@@ -136,14 +136,26 @@ function selectedInField(el: HTMLTextAreaElement | HTMLInputElement): string {
   return text.length > 0 && text.length <= 60 ? text : "";
 }
 
+// One component behind two tabs. "capture" is how-did-it-go and the
+// recording; "notes" is what came out of it. Notes used to sit under the
+// capture form, so a finished upload opened on the questions and the notes
+// had to be scrolled for. The parent renders this in one place for both tabs,
+// so it is the same instance and a summary running when you switch keeps its
+// progress.
 export function DebriefTab({
   m,
   save,
   userId,
+  view,
+  onShowNotes,
+  onShowCapture,
 }: {
   m: MpMeeting;
   save: (p: Partial<MpMeeting>) => void;
   userId: string | null;
+  view: "capture" | "notes";
+  onShowNotes: () => void;
+  onShowCapture: () => void;
 }) {
   const toast = useToast();
   const confirm = useConfirm();
@@ -278,6 +290,8 @@ export function DebriefTab({
     if (!source && !notesText) return;
     setBusy(true);
     setPct(0);
+    // Straight to where the result will be; the progress shows there.
+    onShowNotes();
     // The model reports no progress, so this is an estimate paced off how much
     // text it has to read. It eases toward 95% and only reaches 100 when the
     // notes actually land — it never claims to be done before it is.
@@ -921,7 +935,29 @@ export function DebriefTab({
 
   return (
     <div className="space-y-5">
+      {/* Notes are ready: say so at the top of the capture view, so nobody
+          retypes a debrief that has already been written up. */}
+      {view === "capture" && notesHtml.trim() !== "" && (
+        <button
+          type="button"
+          onClick={onShowNotes}
+          className="flex w-full items-center gap-3 rounded-xl border border-[var(--accent)]/40 bg-[var(--accent-soft)]/40 px-4 py-3 text-left transition hover:border-[var(--accent)]"
+        >
+          <CheckCircle2 size={18} className="shrink-0 text-[var(--accent)]" />
+          <span className="min-w-0 flex-1 text-sm">
+            <span className="font-medium text-ink">Your notes are written.</span>{" "}
+            <span className="text-muted">
+              {actions.length} follow-up{actions.length === 1 ? "" : "s"} pulled out.
+            </span>
+          </span>
+          <span className="shrink-0 text-sm font-semibold text-[var(--accent)]">
+            Open notes →
+          </span>
+        </button>
+      )}
+
       {/* Capture: typed answers to the questions that matter + audio/paste. */}
+      {view === "capture" && (
       <section className="rounded-xl border border-border bg-surface p-4 shadow-sm">
         <h2 className="mb-1 flex items-center gap-2 text-sm font-semibold tracking-tight">
           <span className="grid h-7 w-7 place-items-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent)]">
@@ -932,8 +968,8 @@ export function DebriefTab({
         <p className="mb-4 text-sm text-muted">
           Type what you remember below — a few honest sentences per box is
           plenty — and/or attach the meeting recording. I&apos;ll turn all of it
-          into a summary, pull out every follow-up, and remember it for next
-          time you meet these people. Everything autosaves.
+          into notes and pull out every follow-up, on the Notes tab, and
+          remember it for next time you meet these people. Everything autosaves.
         </p>
 
         <div className="grid gap-3 sm:grid-cols-2">
@@ -1036,88 +1072,124 @@ export function DebriefTab({
           >
             <Sparkles size={15} />
             {busy
-              ? "Analyzing…"
+              ? "Writing the notes…"
               : notesHtml
-                ? "Re-analyze"
-                : "Summarize & extract follow-ups"}
+                ? "Redo the notes"
+                : "Write up the notes"}
           </Button>
         </div>
       </section>
+      )}
 
-      {notesHtml.trim() !== "" && (
+      {/* Asked for the notes before there are any. */}
+      {view === "notes" && !busy && notesHtml.trim() === "" && (
+        <section className="rounded-xl border border-dashed border-border bg-surface p-8 text-center">
+          <p className="text-sm font-medium text-ink">No notes yet</p>
+          <p className="mx-auto mt-1 max-w-sm text-sm text-muted">
+            Answer a question or two about how it went, or attach the
+            recording, and the notes get written here.
+          </p>
+          <Button className="mt-4" onClick={onShowCapture}>
+            Go to Debrief
+          </Button>
+        </section>
+      )}
+
+      {/* The first write-up: nothing to show yet but the progress. */}
+      {view === "notes" && busy && notesHtml.trim() === "" && (
+        <section className="rounded-xl border border-border bg-surface p-5 shadow-sm">
+          <div className="flex items-center gap-3">
+            <p className="flex flex-1 items-center gap-2 text-sm font-medium">
+              <Sparkles size={15} className="animate-pulse text-[var(--accent)]" />
+              Writing up your notes and follow-ups
+            </p>
+            <span className="shrink-0 font-mono text-sm font-semibold tabular-nums text-[var(--accent)]">
+              {pct}%
+            </span>
+          </div>
+          <div className="mt-3 h-2 w-full overflow-hidden rounded-full bg-canvas">
+            <div
+              className="h-full rounded-full bg-[var(--accent)] transition-all duration-300"
+              style={{ width: `${pct}%` }}
+            />
+          </div>
+        </section>
+      )}
+
+      {view === "notes" && notesHtml.trim() !== "" && (
         <>
           <section className="rounded-xl border border-border bg-surface p-4 shadow-sm">
-            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-              <h2 className="text-sm font-semibold uppercase tracking-wide text-muted">
-                Notes
-              </h2>
-              <div className="flex items-center gap-3">
-                <span className="text-[11px] text-muted">Edits save automatically</span>
-                {undoNotes !== null && (
+            {/* Two kinds of button, kept apart: taking the notes somewhere
+                (filled), and changing them (plain text). All eight used to sit
+                in one undifferentiated row of identical grey buttons. */}
+            <div className="mb-3 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-base font-semibold tracking-tight text-ink">Notes</h2>
+                <div className="flex flex-wrap gap-2">
+                  <Button size="sm" variant="secondary" onClick={() => void copyNotes()}>
+                    <Copy size={14} /> {copied ? "Copied" : "Copy all"}
+                  </Button>
                   <Button
                     size="sm"
                     variant="secondary"
+                    onClick={() => setOneNoteOpen(true)}
+                    title="Put these notes at the top of a OneNote page"
+                  >
+                    <NotebookPen size={14} /> To OneNote
+                  </Button>
+                  <Button size="sm" variant="secondary" onClick={() => void openRecap()}>
+                    <Mail size={14} /> Email recap
+                  </Button>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-x-1 gap-y-1 text-xs">
+                <span className="mr-1 text-muted">Edits save as you type.</span>
+                <button
+                  type="button"
+                  onClick={() => openRenameFor("")}
+                  className="flex items-center gap-1 rounded px-1.5 py-1 font-medium text-[var(--accent)] transition hover:bg-canvas"
+                  title="Change a word or phrase everywhere in this meeting"
+                >
+                  <Replace size={12} /> Replace a word
+                </button>
+                {(debrief.transcript || "").trim() && (
+                  <button
+                    type="button"
+                    disabled={filling}
+                    onClick={() => void fillSetup()}
+                    className="flex items-center gap-1 rounded px-1.5 py-1 font-medium text-[var(--accent)] transition hover:bg-canvas disabled:opacity-60"
+                    title="Read attendees, date, objectives and concerns out of the transcript"
+                  >
+                    <Wand2 size={12} /> {filling ? "Reading…" : "Fill in Setup from this"}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() =>
+                    (debrief.transcript || "").trim() ? setRedoOpen(true) : void analyze()
+                  }
+                  className="flex items-center gap-1 rounded px-1.5 py-1 font-medium text-[var(--accent)] transition hover:bg-canvas disabled:opacity-60"
+                >
+                  <Sparkles size={12} /> {busy ? "Working…" : "Redo the notes"}
+                </button>
+                {undoNotes !== null && (
+                  <button
+                    type="button"
                     onClick={() => {
                       save({ debrief: { ...debrief, notesHtml: undoNotes } });
                       setUndoNotes(null);
                     }}
+                    className="flex items-center gap-1 rounded px-1.5 py-1 font-medium text-[var(--accent)] transition hover:bg-canvas"
                   >
-                    <Undo2 size={14} /> Undo shorten
-                  </Button>
-                )}
-                {(debrief.transcript || "").trim() && (
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    disabled={filling}
-                    onClick={() => void fillSetup()}
-                    title="Read attendees, date, objectives and concerns out of the transcript"
-                  >
-                    <Wand2 size={14} /> {filling ? "Reading…" : "Fill in setup"}
-                  </Button>
-                )}
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  onClick={() => void openRecap()}
-                >
-                  <Mail size={14} /> Email recap
-                </Button>
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  onClick={() => openRenameFor("")}
-                  title="Change a word or phrase everywhere in this meeting"
-                >
-                  <Replace size={14} /> Replace
-                </Button>
-                <Button size="sm" variant="secondary" onClick={() => void copyNotes()}>
-                  <Copy size={14} /> {copied ? "Copied" : "Copy all"}
-                </Button>
-                {/* Next to Copy all, because it is the same intention with the
-                    carrying done for you. */}
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  onClick={() => setOneNoteOpen(true)}
-                  title="Put these notes at the top of a OneNote page"
-                >
-                  <NotebookPen size={14} /> To OneNote
-                </Button>
-                {/* Regenerating belongs next to what it regenerates — it used
-                    to live at the bottom of the capture section above, which
-                    is not where anyone looks for it. */}
-                {(debrief.transcript || "").trim() && (
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    disabled={busy}
-                    onClick={() => setRedoOpen(true)}
-                  >
-                    <Sparkles size={14} /> {busy ? "Working…" : "Redo from transcript"}
-                  </Button>
+                    <Undo2 size={12} /> Undo shorten
+                  </button>
                 )}
               </div>
+              <p className="text-[11px] text-muted">
+                Select any words to replace them everywhere, or select inside a
+                bullet to shorten it.
+              </p>
             </div>
 
             {/* One document, not a stack of cards: these get pasted whole
@@ -1224,8 +1296,8 @@ export function DebriefTab({
 
           <section className="rounded-xl border border-border bg-surface p-4 shadow-sm">
             <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
-              <h2 className="text-sm font-semibold uppercase tracking-wide text-muted">
-                Follow-ups ({actions.length})
+              <h2 className="text-base font-semibold tracking-tight text-ink">
+                Follow-ups <span className="font-normal text-muted">({actions.length})</span>
               </h2>
               {/* Default is one Add per item plus Add all. Tick boxes only
                   appear if you ask for them, because most of the time you
@@ -1604,8 +1676,8 @@ export function DebriefTab({
         </div>
       </Modal>
 
-      {/* Territory logging */}
-      {m.kol_id && kol && (
+      {/* Territory logging: once there is something to log. */}
+      {view === "notes" && notesHtml.trim() !== "" && m.kol_id && kol && (
         <TerritoryLogCard m={m} save={save} userId={userId} kolName={`${kol.first_name} ${kol.last_name}`} />
       )}
     </div>

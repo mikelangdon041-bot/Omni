@@ -222,9 +222,9 @@ export async function POST(req: Request) {
     return NextResponse.json({
       id: data.id,
       title: data.title,
-      // Land on the Debrief tab, where the follow-ups can be pushed to the
-      // to-do list and the meeting logged to Territory.
-      path: `/meeting-prep/${data.id}?tab=Debrief`,
+      // Land on the Notes tab: the notes, the follow-ups to push to the to-do
+      // list, and the Territory log are all there.
+      path: `/meeting-prep/${data.id}?tab=Notes`,
       actions: result.actions.length,
       ungrounded: result.ungrounded,
       folderId: personFolder?.id ?? topicFolder?.id ?? null,
