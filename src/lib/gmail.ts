@@ -167,11 +167,20 @@ export function parseLinkedIn(m: { subject: string; text: string }): Item[] {
     if (!mm) continue;
     const title = mm[1].trim();
     const id = mm[2];
-    if (!title || title.includes("[JOB") || seen.has(id)) continue;
+    if (!title || title.includes("[JOB") || /^View job/i.test(title) || seen.has(id)) continue;
     seen.add(id);
     const detail = lines[i + 1]?.includes(" · ") ? lines[i + 1].replace(/ · /g, " - ") : "";
     const extra = /^\$[\d,.]+K?/.test(lines[i + 2] || "") ? lines[i + 2] : "";
     jobs.push({ item_key: id, title, detail, extra, url: `https://www.linkedin.com/jobs/view/${id}/` });
+  }
+  // LinkedIn's recommended jobs (jobs-noreply): "Title", "Company", "Location", then "View job: <url>".
+  for (let i = 3; i < lines.length; i++) {
+    const mm = lines[i].match(/^View job:?\s*(?:\S*\/jobs\/view\/|\[JOB )(\d+)/i);
+    if (!mm || seen.has(mm[1])) continue;
+    const [title, company, place] = [lines[i - 3], lines[i - 2], lines[i - 1]];
+    if (!title || /^(https?:|-{3,}|View )/i.test(title)) continue;
+    seen.add(mm[1]);
+    jobs.push({ item_key: mm[1], title, detail: [company, place].filter(Boolean).join(" - "), extra: "", url: `https://www.linkedin.com/jobs/view/${mm[1]}/` });
   }
   return jobs.length ? jobs : [subjectItem(m)];
 }

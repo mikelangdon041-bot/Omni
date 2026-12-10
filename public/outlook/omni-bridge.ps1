@@ -936,12 +936,24 @@ function Parse-LinkedIn($m) {
     if (-not $mm.Success) { continue }
     $title = $mm.Groups[1].Value.Trim()
     $id = $mm.Groups[2].Value
-    if (-not $title -or $title -match '\[JOB' -or $seen.ContainsKey($id)) { continue }
+    if (-not $title -or $title -match '\[JOB' -or $title -match '^View job' -or $seen.ContainsKey($id)) { continue }
     $seen[$id] = $true
     $detail = ''; $extra = ''
     if ($i + 1 -lt $lines.Count -and $lines[$i + 1] -match ' \u00B7 ') { $detail = $lines[$i + 1] -replace ' \u00B7 ', ' - ' }
     if ($i + 2 -lt $lines.Count -and $lines[$i + 2] -match '^\$[\d,.]+K?') { $extra = $lines[$i + 2] }
     $jobs += @{ item_key = $id; title = $title; detail = $detail; extra = $extra; url = "https://www.linkedin.com/jobs/view/$id/" }
+  }
+  # LinkedIn's recommended jobs (jobs-noreply): Title, Company, Location, then "View job: <url>".
+  for ($i = 3; $i -lt $lines.Count; $i++) {
+    $mm = [regex]::Match($lines[$i], '^View job:?\s*(?:\S*/jobs/view/|\[JOB )(\d+)', 'IgnoreCase')
+    if (-not $mm.Success) { continue }
+    $id = $mm.Groups[1].Value
+    if ($seen.ContainsKey($id)) { continue }
+    $title = $lines[$i - 3]
+    if (-not $title -or $title -match '^(https?:|-{3,}|View )') { continue }
+    $seen[$id] = $true
+    $detail = (@($lines[$i - 2], $lines[$i - 1]) | Where-Object { $_ }) -join ' - '
+    $jobs += @{ item_key = $id; title = $title; detail = $detail; extra = ''; url = "https://www.linkedin.com/jobs/view/$id/" }
   }
   if (-not $jobs.Count) { $jobs += Subject-Item $m }
   return $jobs
