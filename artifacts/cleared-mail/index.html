@@ -1,0 +1,898 @@
+<title>Cleared Mail</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap">
+<style>
+  /* Layout: one narrow column; a tab per tray (alert senders, summaries, cleared, all senders); each row a slip with its one action. */
+  :root {
+    --bg: #f5f7f6;
+    --panel: #ffffff;
+    --ink: #1b2422;
+    --muted: #5c6a66;
+    --line: #dde4e1;
+    --accent: #0f6b5c;
+    --accent-ink: #ffffff;
+    --accent-soft: #e2f1ed;
+    --warn: #8a5a12;
+    --warn-soft: #f7ecd9;
+    --danger: #a3352b;
+    --font-body: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+    --font-data: "IBM Plex Mono", ui-monospace, "Cascadia Mono", Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #111715; --panel: #18201e; --ink: #e4ebe8; --muted: #93a39e; --line: #2a3532;
+      --accent: #4fc2a8; --accent-ink: #0b1513; --accent-soft: #1a332d; --warn: #e2b260; --warn-soft: #362a15; --danger: #f08a7e;
+      color-scheme: dark;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #111715; --panel: #18201e; --ink: #e4ebe8; --muted: #93a39e; --line: #2a3532;
+    --accent: #4fc2a8; --accent-ink: #0b1513; --accent-soft: #1a332d; --warn: #e2b260; --warn-soft: #362a15; --danger: #f08a7e;
+    color-scheme: dark;
+  }
+  * { box-sizing: border-box; }
+  body {
+    background: var(--bg); color: var(--ink); font-family: var(--font-body); font-size: 15px; line-height: 1.45;
+    padding-left: max(16px, env(safe-area-inset-left, 0px));
+    padding-right: max(16px, env(safe-area-inset-right, 0px));
+    padding-block: 28px 48px;
+  }
+  .wrap { max-width: 780px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
+  header { display: flex; flex-direction: column; gap: 4px; }
+  h1 { font-size: 26px; font-weight: 600; margin: 0; letter-spacing: -0.01em; text-wrap: balance; }
+  .sub { color: var(--muted); margin: 0; max-width: 64ch; }
+  .tabs { display: flex; gap: 2px; flex-wrap: wrap; border-bottom: 1px solid var(--line); }
+  .tab {
+    appearance: none; border: 0; background: none; color: var(--muted); font: inherit; font-weight: 500;
+    padding: 10px 10px; border-bottom: 2px solid transparent; margin-bottom: -1px; cursor: pointer;
+  }
+  .tab[aria-selected="true"] { color: var(--ink); border-bottom-color: var(--accent); }
+  button:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .count { font-family: var(--font-data); font-size: 12px; color: var(--muted); margin-left: 4px; }
+  .count.has-new { color: var(--accent); font-weight: 500; }
+  .status { font-size: 13px; color: var(--muted); display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .linkish { font: inherit; font-size: 13px; color: var(--accent); background: none; border: 0; padding: 0; cursor: pointer; text-decoration: underline; }
+  .notice { background: var(--warn-soft); color: var(--warn); border-radius: 8px; padding: 12px 14px; font-size: 14px; }
+  .boxes { display: flex; gap: 6px; flex-wrap: wrap; }
+  .box { font: inherit; font-size: 13px; padding: 5px 11px; border-radius: 999px; border: 1px solid var(--line); background: var(--panel); color: var(--muted); cursor: pointer; }
+  .box[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
+  .hint { font-size: 13px; color: var(--muted); margin: 0; }
+  ul.list { list-style: none; margin: 0; padding: 0; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; }
+  li.item { display: grid; grid-template-columns: 1fr auto; gap: 6px 16px; padding: 14px 16px; border-top: 1px solid var(--line); align-items: start; }
+  li.item:first-child { border-top: 0; }
+  li.day { padding: 10px 16px 6px; font-size: 12px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); border-top: 1px solid var(--line); background: var(--bg); }
+  li.day:first-child { border-top: 0; border-radius: 10px 10px 0 0; }
+  .main { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+  .title { font-weight: 500; overflow-wrap: anywhere; }
+  .title a { color: inherit; text-decoration: none; }
+  .title a:hover { text-decoration: underline; }
+  .meta { color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+  .meta .pay { color: var(--ink); font-family: var(--font-data); font-size: 12.5px; }
+  .when { font-family: var(--font-data); font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .summary { margin: 6px 0 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 4px; font-size: 14px; }
+  .summary li { padding-left: 14px; position: relative; overflow-wrap: anywhere; }
+  .summary li::before { content: ""; position: absolute; left: 2px; top: 0.6em; width: 5px; height: 5px; border-radius: 50%; background: var(--accent); }
+  .side { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; }
+  .actions { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+  .btn {
+    font: inherit; font-size: 13px; font-weight: 500; white-space: nowrap; cursor: pointer;
+    background: var(--accent); color: var(--accent-ink); border: 1px solid var(--accent); border-radius: 6px; padding: 5px 11px;
+  }
+  .btn.quiet { background: var(--panel); color: var(--ink); border-color: var(--line); }
+  .btn.danger { background: var(--panel); color: var(--danger); border-color: var(--line); }
+  .btn:disabled { cursor: default; opacity: 0.55; }
+  .searchbar { display: flex; gap: 8px; }
+  .searchbar input { flex: 1; min-width: 0; font: inherit; color: var(--ink); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; }
+  .searchbar input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .chip.where { background: var(--bg); color: var(--muted); border: 1px solid var(--line); }
+  .chip.where.deleted, .chip.where.junk { background: var(--warn-soft); color: var(--warn); border-color: transparent; }
+  .chip { font-size: 12px; border-radius: 999px; padding: 3px 9px; white-space: nowrap; }
+  .chip.back { background: var(--accent-soft); color: var(--accent); }
+  .chip.gone { background: var(--warn-soft); color: var(--warn); }
+  .new { font-size: 11px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--accent-ink); background: var(--accent); border-radius: 4px; padding: 1px 6px; margin-right: 8px; vertical-align: 2px; }
+  .note { font-size: 12px; color: var(--muted); max-width: 30ch; text-align: right; }
+  .note.err { color: var(--warn); }
+  .note a { color: var(--accent); }
+  .empty { padding: 28px 16px; color: var(--muted); text-align: center; }
+  li.suggest { background: var(--accent-soft); }
+  .why { font-size: 13px; color: var(--accent); font-weight: 500; }
+  .brief { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 18px 20px; display: flex; flex-direction: column; gap: 8px; }
+  .brief h3 { font-size: 13px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); margin: 10px 0 0; }
+  .brief h3:first-child { margin-top: 0; }
+  .brief p { margin: 0; overflow-wrap: anywhere; }
+  .brief ul { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; }
+  .brief li { overflow-wrap: anywhere; }
+  .brief-bar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .clear-bar { margin-top: 12px; }
+  li.listbar { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; padding: 4px 0 10px; list-style: none; }
+  .capitalone-title { font-size: 15.5px; }
+  .clear-bar .hint { margin: 0; }
+  @media (max-width: 560px) {
+    li.item { grid-template-columns: 1fr; }
+    .side { align-items: flex-start; }
+    .actions { justify-content: flex-start; }
+    .note { text-align: left; max-width: none; }
+  }
+  @media (prefers-reduced-motion: no-preference) { .btn { transition: opacity 0.15s; } }
+</style>
+
+<div class="wrap">
+  <header>
+    <h1>Cleared Mail</h1>
+    <p class="sub">Alert emails, senders you chose to summarize, and senders you chose to clear go to Trash. The lists show the ones you hadn't read yet; Cleared shows everything your Delete and Clear rules removed. Back to Inbox returns any of them for 30 days. Senders lists everyone who emailed you this month, with one-tap Unsubscribe, Clear and Summarize.</p>
+    <div class="brief-bar clear-bar"><button class="btn" id="clear-now" type="button">Clear now</button><span class="hint" id="clear-note">Runs work, Gmail and spam Gmail right away instead of waiting for the 15-minute pass.</span></div>
+  </header>
+
+  <div class="tabs" role="tablist" aria-label="View">
+    <button class="tab" role="tab" id="tab-brief" data-tab="brief">Brief</button>
+    <button class="tab" role="tab" id="tab-linkedin" data-tab="linkedin">LinkedIn jobs<span class="count" id="n-linkedin"></span></button>
+    <button class="tab" role="tab" id="tab-slickdeals" data-tab="slickdeals">Slickdeals<span class="count" id="n-slickdeals"></span></button>
+    <button class="tab" role="tab" id="tab-capitalone" data-tab="capitalone">Capital One<span class="count" id="n-capitalone"></span></button>
+    <button class="tab" role="tab" id="tab-summary" data-tab="summary">Summaries<span class="count" id="n-summary"></span></button>
+    <button class="tab" role="tab" id="tab-cleared" data-tab="cleared">Cleared<span class="count" id="n-cleared"></span></button>
+    <button class="tab" role="tab" id="tab-senders" data-tab="senders">Senders<span class="count" id="n-senders"></span></button>
+    <button class="tab" role="tab" id="tab-travel" data-tab="travel">Travel<span class="count" id="n-travel"></span></button>
+    <button class="tab" role="tab" id="tab-search" data-tab="search">Search</button>
+  </div>
+
+  <div class="status"><span id="status-text">Loading from Outlook...</span><button class="linkish" id="refresh" type="button" hidden>Refresh</button></div>
+  <div class="notice" id="notice" hidden></div>
+  <div class="boxes" id="boxes" hidden></div>
+  <form class="searchbar" id="searchbar" role="search" hidden>
+    <input id="q" type="search" placeholder="Search every mailbox, Trash included" aria-label="Search every mailbox" autocomplete="off">
+    <button class="btn" type="submit" id="q-go">Search</button>
+  </form>
+  <p class="hint" id="hint" hidden></p>
+
+  <ul class="list" id="list" role="tabpanel">
+    <li class="empty">Loading...</li>
+  </ul>
+</div>
+
+<script>
+  const SERVER = "Outlook";
+  const T_LIST = "list_cleared_mail", T_RESTORE = "restore_cleared_mail";
+  const T_SENDERS = "list_senders", T_UNSUB = "unsubscribe_sender", T_RULE = "set_mail_rule";
+  const T_TRIPS = "list_trips", T_FIX = "apply_travel_fixes";
+  const T_CLEAR = "clear_now", T_SEEN = "mark_cleared_seen";
+  const T_FIND = "find_mail", T_BACK = "restore_found_mail";
+  let found = null, foundQuery = "", findBusy = false, findNote = "";
+  let trips = { flights: [], fixes: [], automatic: false, checked: null };
+  let gcalStale = [];        // Google Calendar flight events not matching a booked flight
+  let gcalNote = "";
+  let tripsLoaded = false;
+  const ITEM_TABS = ["linkedin", "slickdeals", "capitalone", "summary", "cleared"];
+  const EMPTY = {
+    linkedin: "No LinkedIn job alerts cleared yet. New ones show up here within 15 minutes of arriving.",
+    slickdeals: "No Slickdeals emails cleared yet.",
+    capitalone: "No Capital One emails cleared yet.",
+    summary: "Nothing summarized yet. Pick Summarize on a sender in Senders and their emails show up here as a few lines each.",
+    cleared: "Empty because no sender is set to Delete or Clear yet. Open Senders: the suggested ones are at the top. Tap Delete (work) or Clear on any sender and from then on their emails go to Trash and are listed here by day, so you can bring back anything that shouldn't have gone.",
+    senders: "No senders in this mailbox this month.",
+    travel: "No upcoming flights in your travel emails.",
+    brief: "",
+    search: "",
+  };
+  let briefText = "", briefAt = "", briefBusy = false, briefNote = "";
+  try { const b = JSON.parse(localStorage.getItem("cleared-mail-brief") || "null"); if (b && b.text) { briefText = b.text; briefAt = b.at; } } catch (e) {}
+  let sample = null;
+
+  let tab = "linkedin";
+  let box = "";
+  let items = [];
+  let senders = [];
+  let mailboxes = [];
+  let sendersLoaded = false;
+  const busy = new Set();      // keys of actions in flight
+  const notes = new Map();     // key -> {text, err, link}
+  let mcp = null;
+  const unwatch = {};
+
+  try { const s = localStorage.getItem("cleared-mail-tab"); if (s && EMPTY[s]) tab = s; } catch (e) {}
+  try { const b = localStorage.getItem("cleared-mail-box"); if (b) box = b; } catch (e) {}
+
+  let newSince = null;
+  try {
+    const last = localStorage.getItem("cleared-mail-last-visit");
+    if (last && !isNaN(Date.parse(last))) newSince = new Date(last);
+    localStorage.setItem("cleared-mail-last-visit", new Date().toISOString());
+  } catch (e) {}
+  const isNew = (it) => !!(newSince && it.added && new Date(it.added) > newSince && !it.restored);
+
+  const $ = (id) => document.getElementById(id);
+  const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text != null) n.textContent = text; return n; };
+
+  function boxLabel(mb) {
+    if (!mb) return "Alerts";
+    const m = mb.toLowerCase();
+    if (/recordati/.test(m)) return "Work";
+    if (/spam/.test(m)) return "Spam Gmail";
+    if (/icloud/.test(m)) return "iCloud";
+    if (/gmail/.test(m)) return "Gmail";
+    return mb;
+  }
+  const isWork = (mb) => /recordati/i.test(mb || "");
+
+  function fmtWhen(iso) {
+    const d = new Date(iso);
+    if (isNaN(d)) return "";
+    const sameYear = d.getFullYear() === new Date().getFullYear();
+    return d.toLocaleDateString(undefined, sameYear ? { month: "short", day: "numeric" } : { month: "short", day: "numeric", year: "numeric" });
+  }
+  function dayLabel(iso) {
+    const d = new Date(iso); if (isNaN(d)) return "Earlier";
+    const today = new Date(); const y = new Date(); y.setDate(today.getDate() - 1);
+    if (d.toDateString() === today.toDateString()) return "Today";
+    if (d.toDateString() === y.toDateString()) return "Yesterday";
+    return d.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" });
+  }
+
+  function setStatus(text, showRefresh) { $("status-text").textContent = text; $("refresh").hidden = !showRefresh; }
+  function showNotice(text) { $("notice").textContent = text || ""; $("notice").hidden = !text; }
+
+  function messageFor(err, write) {
+    switch (err && err.code) {
+      case "needs_reauth": return "Your Outlook connector needs to sign in again: claude.ai Settings, Connectors, Outlook.";
+      case "server_not_connected":
+      case "server_not_found": return "Add the Outlook connector in claude.ai Settings, Connectors to use this page.";
+      case "selection_required": return "Choose which Outlook connector this page should use when claude.ai asks.";
+      case "not_in_manifest":
+      case "approval_required":
+      case "consent_required": return "This page needs your OK to use the Outlook connector. Allow it when claude.ai asks, or turn it on in this page's permissions.";
+      case "blocked_by_policy": return "Your organization blocks this connector here.";
+      case "server_unavailable": return write ? "Outlook didn't answer in time. It may still have done it; refresh before trying again." : "Outlook didn't answer just now. Try Refresh in a moment.";
+      case "tool_error": return (err.message || "Outlook reported a problem.").replace(/^Outlook on the PC said:\s*/, "");
+      case "not_granted":
+      case "capability_disabled":
+      case "capability_removed": return "Connectors aren't available in this view. Open the page on claude.ai.";
+      default: return write ? "That didn't go through. Refresh, then try again." : "Couldn't load. Try Refresh.";
+    }
+  }
+
+  // ------------------------------------------------------------ render
+
+  function renderTabs() {
+    for (const s of ITEM_TABS) {
+      const n = items.filter((i) => i.source === s && !i.restored).length;
+      const fresh = items.filter((i) => i.source === s && isNew(i)).length;
+      const c = $("n-" + s);
+      c.textContent = items.length ? (fresh ? `${n} · ${fresh} new` : String(n)) : "";
+      c.classList.toggle("has-new", fresh > 0);
+    }
+    const sugg = senders.filter((s) => s.suggest).length;
+    $("n-senders").textContent = sendersLoaded && sugg ? `${sugg} suggested` : "";
+    $("n-senders").classList.toggle("has-new", sugg > 0);
+    const fx = trips.fixes.length;
+    $("n-travel").textContent = tripsLoaded ? (fx ? `${trips.flights.length} · ${fx} to fix` : String(trips.flights.length)) : "";
+    $("n-travel").classList.toggle("has-new", fx > 0);
+    document.querySelectorAll(".tab").forEach((t) => t.setAttribute("aria-selected", String(t.dataset.tab === tab)));
+    $("list").setAttribute("aria-labelledby", "tab-" + tab);
+  }
+
+  function restoreSide(it) {
+    const side = el("div", "side");
+    if (it.restored) side.append(el("span", "chip back", "In Inbox"));
+    else if (!it.restorable) side.append(el("span", "chip gone", "Gone from Trash"));
+    else {
+      const k = "restore:" + it.id;
+      const b = el("button", "btn", busy.has(k) ? "Moving..." : "Back to Inbox");
+      b.type = "button"; b.id = "restore-" + it.id; b.disabled = busy.has(k) || !mcp;
+      b.addEventListener("click", () => restore(it));
+      side.append(b);
+    }
+    {
+      const sk = "seen1:" + it.id;
+      const s = el("button", "btn quiet", busy.has(sk) ? "..." : "Seen");
+      s.type = "button"; s.disabled = busy.has(sk) || !mcp; s.title = "Take this off the list (it stays in Trash)";
+      s.addEventListener("click", () => act(sk, async () => {
+        await mcp.callTool(SERVER, T_SEEN, { ids: [it.id] });
+        items = items.filter((i) => i.id !== it.id);
+        try { await mcp.invalidate(SERVER, T_LIST); } catch (e) {}
+      }));
+      side.append(s);
+      addNote(side, sk);
+    }
+    addNote(side, "restore:" + it.id);
+    return side;
+  }
+
+  function addNote(side, key) {
+    const n = notes.get(key);
+    if (!n) return;
+    const d = el("div", "note" + (n.err ? " err" : ""), n.text);
+    if (n.link && n.link.startsWith("https://")) {
+      d.append(" ");
+      const a = el("a", null, "Open the unsubscribe page"); a.href = n.link; a.target = "_blank"; a.rel = "noopener";
+      d.append(a);
+    }
+    side.append(d);
+  }
+
+  function renderItems(list) {
+    const firstOf = (i) => Date.parse(i.first_received || i.received) || 0;
+    const byAdded = (i) => Date.parse(i.cleared || i.added || i.received) || 0;
+    let rows = items.filter((i) => i.source === tab);
+    rows.sort(tab === "cleared" ? (a, b) => byAdded(b) - byAdded(a) : (a, b) => firstOf(b) - firstOf(a));
+    if (!rows.length) { list.append(el("li", "empty", EMPTY[tab])); return; }
+    {
+      const bar = el("li", "listbar");
+      const what = tab === "cleared" ? `${rows.length} cleared that you haven't looked over` : `${rows.length} you haven't read${tab === "linkedin" ? " (jobs outside your territory are hidden)" : ""}`;
+      bar.append(el("span", "hint", `${what}. They stay in your morning and evening reminder until you mark them seen.`));
+      const key = "seen:" + tab;
+      const b = el("button", "btn quiet", busy.has(key) ? "Marking..." : "Mark all seen");
+      b.type = "button"; b.disabled = busy.has(key);
+      b.addEventListener("click", () => markSeen(tab));
+      bar.append(b);
+      if (notes.has(key)) bar.append(el("span", "hint", notes.get(key).text));
+      list.append(bar);
+    }
+    let lastDay = null;
+    for (const it of rows) {
+      if (tab === "cleared") {
+        const d = dayLabel(it.cleared || it.added);
+        if (d !== lastDay) {
+          const count = rows.filter((r) => dayLabel(r.cleared || r.added) === d).length;
+          list.append(el("li", "day", `${d} · ${count} cleared`));
+          lastDay = d;
+        }
+      }
+      const li = el("li", "item");
+      const main = el("div", "main");
+      const title = el("div", "title");
+      if (isNew(it)) title.append(el("span", "new", "New"));
+      // Capital One: the facts lead ("limit raised from $X to $Y"); the subject is the small print.
+      const facts = tab === "capitalone" && it.detail;
+      const headline = facts ? it.detail : it.title;
+      if (typeof it.url === "string" && it.url.startsWith("https://")) {
+        const a = el("a", null, headline); a.href = it.url; a.target = "_blank"; a.rel = "noopener"; title.append(a);
+      } else title.append(headline);
+      main.append(title);
+
+      const metaBits = [];
+      if (facts) { if (it.mailbox) metaBits.push(boxLabel(it.mailbox)); }
+      else if (it.detail) metaBits.push(it.detail);
+      if ((tab === "summary" || tab === "cleared") && it.mailbox) metaBits.push(boxLabel(it.mailbox));
+      const meta = el("div", "meta", metaBits.join(" · "));
+      if (it.extra) { if (metaBits.length) meta.append(" · "); meta.append(el("span", "pay", it.extra)); }
+      if (meta.textContent) main.append(meta);
+
+      const first = it.first_received || it.received;
+      const when = it.emails > 1 && fmtWhen(it.received) !== fmtWhen(first)
+        ? `First seen ${fmtWhen(first)} · in ${it.emails} emails, latest ${fmtWhen(it.received)}`
+        : it.emails > 1 ? `${fmtWhen(first)} · in ${it.emails} emails` : fmtWhen(first);
+      main.append(el("div", "when", when));
+
+      if (it.summary) {
+        const ul = el("ul", "summary");
+        for (const line of it.summary.split("\n")) {
+          const t = line.replace(/^\s*[-*•]\s*/, "").trim();
+          if (t) ul.append(el("li", null, t));
+        }
+        main.append(ul);
+      }
+      li.append(main, restoreSide(it));
+      list.append(li);
+    }
+  }
+
+  function renderSenders(list) {
+    const boxes = $("boxes");
+    boxes.replaceChildren();
+    if (!box || !mailboxes.includes(box)) box = mailboxes[0] || "";
+    for (const mb of mailboxes) {
+      const b = el("button", "box", `${boxLabel(mb)} · ${senders.filter((s) => s.mailbox === mb).length}`);
+      b.type = "button"; b.setAttribute("aria-pressed", String(mb === box)); b.title = mb;
+      b.addEventListener("click", () => { box = mb; try { localStorage.setItem("cleared-mail-box", mb); } catch (e) {} render(); });
+      boxes.append(b);
+    }
+    boxes.hidden = !mailboxes.length;
+    $("hint").hidden = !mailboxes.length;
+    $("hint").textContent = isWork(box)
+      ? "Delete moves this sender's email to Deleted Items from now on and lists each one under Cleared, so you can bring any back."
+      : "Clear sends this sender's email to Trash from now on; Summarize does the same but keeps a few lines of each under Summaries.";
+
+    if (!sendersLoaded) { list.append(el("li", "empty", "Loading senders...")); return; }
+    const all = senders.filter((s) => s.mailbox === box);
+    if (!all.length) { list.append(el("li", "empty", EMPTY.senders)); return; }
+    const suggested = all.filter((s) => s.suggest);
+    const rest = all.filter((s) => !s.suggest);
+    if (suggested.length) list.append(el("li", "day", `Suggested from what you do with them · ${suggested.length}`));
+    let headed = false;
+    for (const s of [...suggested, ...rest]) {
+      if (!s.suggest && suggested.length && !headed) { list.append(el("li", "day", "Everyone else this month")); headed = true; }
+      const li = el("li", "item" + (s.suggest ? " suggest" : ""));
+      const main = el("div", "main");
+      main.append(el("div", "title", s.name || s.sender));
+      if (s.suggest) main.append(el("div", "why", s.suggest_reason + (s.suggest === "summarize" ? " Summarize them instead?" : isWork(s.mailbox) ? " Delete them from now on?" : " Clear them from now on?")));
+      main.append(el("div", "meta", (s.name ? s.sender + " · " : "") + `${s.emails} email${s.emails === 1 ? "" : "s"} this month`));
+      if (s.last_subject) main.append(el("div", "when", "Latest: " + s.last_subject));
+      const side = el("div", "side");
+      const actions = el("div", "actions");
+      const key = s.mailbox + "|" + s.sender;
+
+      if (s.unsubscribe === "done") actions.append(el("span", "chip back", "Unsubscribed"));
+      else if (s.can_unsubscribe) {
+        const k = "unsub:" + key;
+        const b = el("button", "btn", busy.has(k) ? "Unsubscribing..." : s.unsubscribe === "needs_you" ? "Try again" : "Unsubscribe");
+        b.type = "button"; b.disabled = busy.has(k) || !mcp;
+        b.addEventListener("click", () => unsubscribe(s));
+        actions.append(b);
+      }
+      if (s.rule) {
+        actions.append(el("span", "chip back", s.rule === "summarize" ? "Summarizing" : isWork(s.mailbox) ? "Deleting" : "Clearing"));
+        const k = "rule:" + key;
+        const stop = el("button", "btn quiet", busy.has(k) ? "..." : "Stop");
+        stop.type = "button"; stop.disabled = busy.has(k) || !mcp;
+        stop.addEventListener("click", () => setRule(s, "none"));
+        actions.append(stop);
+      } else {
+        const k = "rule:" + key;
+        const clear = el("button", "btn danger", isWork(s.mailbox) ? "Delete" : "Clear");
+        clear.type = "button"; clear.disabled = busy.has(k) || !mcp;
+        clear.addEventListener("click", () => setRule(s, "clear"));
+        const sum = el("button", "btn quiet", "Summarize");
+        sum.type = "button"; sum.disabled = busy.has(k) || !mcp;
+        sum.addEventListener("click", () => setRule(s, "summarize"));
+        // The suggested action goes first and filled.
+        if (s.suggest === "summarize") { sum.className = "btn"; actions.append(sum, clear); }
+        else if (s.suggest === "clear") { clear.className = "btn"; actions.append(clear, sum); }
+        else actions.append(clear, sum);
+        if (s.suggest) {
+          const ign = el("button", "btn quiet", "Not this one");
+          ign.type = "button"; ign.disabled = busy.has(k) || !mcp;
+          ign.addEventListener("click", () => setRule(s, "ignore"));
+          actions.append(ign);
+        }
+      }
+      side.append(actions);
+      addNote(side, "unsub:" + key);
+      addNote(side, "rule:" + key);
+      li.append(main, side);
+      list.append(li);
+    }
+  }
+
+  function renderTravel(list) {
+    $("boxes").hidden = true;
+    $("hint").hidden = false;
+    $("hint").textContent = "Rebuilt from your airline and Egencia emails, with changes and cancellations applied. Missing flights are added to your work calendar automatically. "
+      + (trips.automatic ? "Stale and duplicate flight events are removed automatically." : "Stale and duplicate flight events wait here for your OK.");
+    if (!tripsLoaded) { list.append(el("li", "empty", "Loading flights...")); return; }
+    if (trips.fixes.length) {
+      const head = el("li", "day", `Calendar fixes · ${trips.fixes.length}`);
+      list.append(head);
+      for (const f of trips.fixes) {
+        const li = el("li", "item");
+        const main = el("div", "main");
+        main.append(el("div", "title", "Remove: " + f.subject));
+        main.append(el("div", "meta", f.reason));
+        if (f.start_utc) main.append(el("div", "when", new Date(f.start_utc).toLocaleString(undefined, { weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })));
+        const side = el("div", "side");
+        const actions = el("div", "actions");
+        const k = "fix:" + f.id;
+        const keep = el("button", "btn quiet", "Keep");
+        keep.type = "button"; keep.disabled = busy.has(k) || busy.has("fix:all") || !mcp;
+        keep.addEventListener("click", () => applyFix([f.id], true, false));
+        actions.append(keep);
+        side.append(actions);
+        addNote(side, k);
+        li.append(main, side);
+        list.append(li);
+      }
+      const li = el("li", "item");
+      const main = el("div", "main");
+      main.append(el("div", "meta", "Removed events go to Deleted Items in Outlook, so any can be brought back."));
+      const side = el("div", "side");
+      const actions = el("div", "actions");
+      const all = el("button", "btn danger", busy.has("fix:all") ? "Removing..." : `Remove ${trips.fixes.length}`);
+      all.type = "button"; all.disabled = busy.has("fix:all") || !mcp;
+      all.addEventListener("click", () => applyFix(null, false, false));
+      const auto = el("button", "btn", "Remove and fix automatically from now on");
+      auto.type = "button"; auto.disabled = busy.has("fix:all") || !mcp;
+      auto.addEventListener("click", () => applyFix(null, false, true));
+      actions.append(all, auto);
+      side.append(actions);
+      addNote(side, "fix:all");
+      li.append(main, side);
+      list.append(li);
+      list.append(el("li", "day", `Booked flights · ${trips.flights.length}`));
+    }
+    if (gcalStale.length || gcalNote) {
+      list.append(el("li", "day", `Google Calendar · ${gcalStale.length} old flight${gcalStale.length === 1 ? "" : "s"}`));
+      if (gcalNote) list.append(el("li", "empty", gcalNote));
+      for (const g of gcalStale) {
+        const li = el("li", "item");
+        const main = el("div", "main");
+        main.append(el("div", "title", "Remove: " + g.summary));
+        main.append(el("div", "meta", `Gmail added this, but you're not booked on ${g.flight} that day.`));
+        main.append(el("div", "when", new Date(g.start).toLocaleString(undefined, { weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })));
+        const side = el("div", "side");
+        const k = "gcal:" + g.id;
+        const b = el("button", "btn quiet", busy.has(k) ? "Removing..." : "Remove");
+        b.type = "button"; b.disabled = busy.has(k) || busy.has("gcal:all") || !mcp;
+        b.addEventListener("click", () => removeGcal([g]));
+        side.append(b);
+        addNote(side, k);
+        li.append(main, side);
+        list.append(li);
+      }
+      if (gcalStale.length > 1) {
+        const li = el("li", "item");
+        li.append(el("div", "main"));
+        const side = el("div", "side");
+        const b = el("button", "btn danger", busy.has("gcal:all") ? "Removing..." : `Remove all ${gcalStale.length} from Google Calendar`);
+        b.type = "button"; b.disabled = busy.has("gcal:all") || !mcp;
+        b.addEventListener("click", () => removeGcal(gcalStale.slice()));
+        side.append(b);
+        addNote(side, "gcal:all");
+        li.append(side);
+        list.append(li);
+      }
+      list.append(el("li", "day", `Booked flights · ${trips.flights.length}`));
+    }
+    if (!trips.flights.length) { list.append(el("li", "empty", EMPTY.travel)); return; }
+    for (const f of trips.flights) {
+      const li = el("li", "item");
+      const main = el("div", "main");
+      main.append(el("div", "title", `${f.flight_number} · ${f.origin} to ${f.destination}`));
+      main.append(el("div", "meta", `${f.depart_local}  →  ${f.arrive_local}`));
+      if (f.confirmation) main.append(el("div", "when", "Confirmation " + f.confirmation));
+      li.append(main, el("div", "side"));
+      list.append(li);
+    }
+  }
+
+  // ------------------------------------------------------------ brief on demand
+
+  function renderBrief(list) {
+    $("boxes").hidden = true; $("hint").hidden = true;
+    const wrap = el("li", null);
+    wrap.style.listStyle = "none";
+    const bar = el("div", "brief-bar");
+    const go = el("button", "btn", briefBusy ? "Making your brief..." : briefText ? "Make it again now" : "Make my brief now");
+    go.type = "button"; go.id = "brief-go"; go.disabled = briefBusy || !mcp || !sample;
+    go.addEventListener("click", makeBrief);
+    bar.append(go);
+    if (briefAt) bar.append(el("span", "when", "Made " + new Date(briefAt).toLocaleString(undefined, { weekday: "short", hour: "numeric", minute: "2-digit" })));
+    if (briefNote) bar.append(el("span", "note err", briefNote));
+    wrap.append(bar);
+    const box = el("div", "brief");
+    if (!briefText) box.append(el("p", "hint", sample ? "Your morning brief, any time: today's calendar (work and Google), email that needs you, payment problems, replies you're waiting on, new jobs worth a look and upcoming flights." : "Making a brief here needs claude.ai to let this page ask Claude. Open the page on claude.ai."));
+    else {
+      let ul = null;
+      for (const raw of briefText.split("\n")) {
+        const line = raw.trim();
+        if (!line) { ul = null; continue; }
+        const h = /^#{1,4}\s*(.+)$/.exec(line) || (/^[A-Z][A-Za-z0-9 ,&/'-]{2,40}:$/.test(line) ? [line, line.replace(/:$/, "")] : null);
+        if (h) { box.append(el("h3", null, h[1].replace(/\*\*/g, ""))); ul = null; continue; }
+        const b = /^[-*•]\s+(.+)$/.exec(line);
+        if (b) { if (!ul) { ul = el("ul"); box.append(ul); } ul.append(el("li", null, b[1].replace(/\*\*/g, ""))); continue; }
+        box.append(el("p", null, line.replace(/\*\*/g, ""))); ul = null;
+      }
+    }
+    wrap.append(box);
+    list.append(wrap);
+  }
+
+  async function gather(name, server, tool, input) {
+    try {
+      const r = await mcp.callTool(server, tool, input, { cache: false });
+      const text = (r.content || []).filter((c) => c.type === "text").map((c) => c.text).join("\n") || JSON.stringify(r.payload ?? "");
+      return `### ${name}\n${text.slice(0, 12000)}`;
+    } catch (e) {
+      return `### ${name}\n(couldn't load: ${(e && e.code) || "error"})`;
+    }
+  }
+
+  async function makeBrief() {
+    if (!mcp || !sample || briefBusy) return;
+    briefBusy = true; briefNote = ""; render();
+    const now = new Date();
+    const day0 = new Date(now); day0.setHours(0, 0, 0, 0);
+    const day1 = new Date(day0); day1.setDate(day0.getDate() + 1);
+    const local = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}T00:00:00`;
+    const since = new Date(now.getTime() - 20 * 3600e3).toISOString();
+    try {
+      const parts = await Promise.all([
+        gather("Work calendar today (Outlook)", SERVER, "list_events", { start: local(day0).slice(0, 10), end: local(day0).slice(0, 10) }),
+        gather("Unread work email (Outlook)", SERVER, "search_mail", { unread_only: true, since, limit: 25 }),
+        gather("Mail checks: payment problems, waiting on a reply, new LinkedIn jobs", SERVER, "mail_checks", { jobs_since: since }),
+        gather("Flights", SERVER, T_TRIPS, {}),
+        gather("Personal calendar today (Google)", "Google Calendar", "list_events", { startTime: local(day0), endTime: local(day1), orderBy: "startTime", pageSize: 25 }),
+        gather("Unread personal email (Gmail)", "Gmail", "search_threads", { query: "is:unread newer_than:1d -category:promotions -category:social", pageSize: 20, view: "THREAD_VIEW_SUMMARY" }),
+      ]);
+      const prompt = [
+        `Write Zak's brief for ${now.toLocaleString(undefined, { weekday: "long", month: "long", day: "numeric", hour: "numeric", minute: "2-digit" })}. Zak is an MSL Field Director at Recordati Rare Diseases in Los Angeles (Pacific time).`,
+        "Use only the data below. Sections, each a short heading line starting with ## and then '- ' bullets, skipping any section with nothing in it:",
+        "## Needs attention: payment problems first, then anything urgent.",
+        "## Today: work and personal calendar merged in time order, flagging conflicts and back-to-backs.",
+        "## Email that needs you: people asking for something, who and what and by when. Skip newsletters and notifications, and anything marked YOU REPLIED unless someone wrote since.",
+        "## Waiting on replies: up to five, oldest first, with how many days.",
+        "## Jobs worth a look: the best three new LinkedIn jobs for a field medical leader with neuro and psychiatry interests, remote or Los Angeles, each with one line on why.",
+        "## Travel: flights in the next 7 days and any calendar fixes waiting.",
+        "Plain short lines. No em dashes. No sign-off.",
+        "",
+        ...parts,
+      ].join("\n");
+      const out = await sample(prompt, { cache: false });
+      briefText = (out && out.text) || "";
+      briefAt = new Date().toISOString();
+      try { localStorage.setItem("cleared-mail-brief", JSON.stringify({ text: briefText, at: briefAt })); } catch (e) {}
+    } catch (e) {
+      briefNote = e && e.code === "not_granted" ? "This page isn't allowed to ask Claude. Allow it when claude.ai asks." : e && e.code === "rate_limited" ? "Too many briefs just now. Try again in a minute." : "Couldn't make the brief. Try again.";
+    } finally {
+      briefBusy = false; render();
+    }
+  }
+
+  // Search: one box for every mailbox and folder, so "did it come, or was it
+  // removed?" has one answer. Results in Trash / Deleted Items can come back.
+  const KIND = { inbox: "Inbox", sent: "Sent", archive: "Archived", deleted: "Trash", junk: "Spam" };
+  async function runFind(q) {
+    q = (q || "").trim();
+    if (!q || !mcp || findBusy) return;
+    findBusy = true; findNote = ""; foundQuery = q; found = null; render();
+    try {
+      const r = await mcp.callTool(SERVER, T_FIND, { query: q }, { cache: false });
+      const p = r.payload || {};
+      found = Array.isArray(p.results) ? p.results : [];
+      findNote = (p.notes || []).join(" ");
+    } catch (e) {
+      found = []; findNote = messageFor(e, false);
+    } finally { findBusy = false; render(); }
+  }
+  function renderSearch(list) {
+    $("boxes").hidden = true; $("hint").hidden = true;
+    if (findBusy) { list.append(el("li", "empty", `Looking for "${foundQuery}" in every mailbox, Trash included... (about 30 seconds)`)); return; }
+    if (!found) { list.append(el("li", "empty", "Type a name, sender or subject. It looks in your work Outlook, iCloud and both Gmails, in every folder: Inbox, archived, Sent, Trash / Deleted Items and Spam. If an email isn't here, it never arrived.")); return; }
+    const head = el("li", "listbar");
+    head.append(el("span", "hint", found.length ? `${found.length} found for "${foundQuery}", newest first.` : `Nothing found for "${foundQuery}" in any mailbox or folder, so it never arrived (or was emptied from Trash after 30 days).`));
+    list.append(head);
+    if (findNote) list.append(el("li", "listbar", findNote));
+    for (const r of found) {
+      const li = el("li", "item");
+      const main = el("div", "main");
+      const title = el("div", "title");
+      if (typeof r.link === "string" && r.link.startsWith("https://")) { const a = el("a", null, r.subject || "(no subject)"); a.href = r.link; a.target = "_blank"; a.rel = "noopener"; title.append(a); }
+      else title.append(r.subject || "(no subject)");
+      main.append(title);
+      main.append(el("div", "meta", [r.from_name || r.from_email, boxLabel(r.mailbox)].filter(Boolean).join(" · ")));
+      main.append(el("div", "when", fmtWhen(r.received_utc)));
+      if (r.preview) main.append(el("div", "meta", r.preview));
+      const side = el("div", "side");
+      side.append(el("span", "chip where " + (r.kind || ""), KIND[r.kind] || r.folder || ""));
+      if (r.kind === "deleted") {
+        const k = "back:" + (r.gmail_id || r.entry_id || r.message_id);
+        if (notes.has(k) && !notes.get(k).err) side.append(el("span", "chip back", "In Inbox"));
+        else {
+          const b = el("button", "btn", busy.has(k) ? "Moving..." : "Back to Inbox");
+          b.type = "button"; b.disabled = busy.has(k) || !mcp;
+          b.addEventListener("click", () => act(k, async () => {
+            await mcp.callTool(SERVER, T_BACK, { mailbox: r.mailbox, message_id: r.message_id || "", entry_id: r.entry_id || "", gmail_id: r.gmail_id || "" });
+            notes.set(k, { text: "Moved back to the Inbox." });
+          }));
+          side.append(b);
+        }
+        addNote(side, k);
+      }
+      li.append(main, side);
+      list.append(li);
+    }
+  }
+
+  function render() {
+    $("searchbar").hidden = tab !== "search";
+    renderTabs();
+    const list = $("list");
+    list.replaceChildren();
+    if (tab === "brief") renderBrief(list);
+    else if (tab === "senders") renderSenders(list);
+    else if (tab === "travel") renderTravel(list);
+    else if (tab === "search") renderSearch(list);
+    else { $("boxes").hidden = true; $("hint").hidden = true; renderItems(list); }
+  }
+
+  function watchTrips() {
+    if (unwatch.trips) unwatch.trips();
+    unwatch.trips = mcp.watchTool(SERVER, T_TRIPS, {}, (ev) => {
+      if (ev.type === "data") {
+        const p = ev.result && ev.result.payload;
+        if (p && Array.isArray(p.flights)) { trips = { flights: p.flights, fixes: p.fixes || [], automatic: !!p.automatic, checked: p.checked }; tripsLoaded = true; render(); checkGcal(); }
+      } else handleWatchError(ev.error);
+    }, { refetchInterval: 600000 });
+  }
+
+  // Gmail adds a Google Calendar event for every flight email, and never takes
+  // the old one away when a flight changes. Anything for an airline we track,
+  // in the future, on a day you're not booked on that flight, is offered for removal.
+  const TRACKED = new Set(["DL", "UA", "AA", "AS", "WN", "B6"]);
+  const flightId = (s) => { const m = /\b(DL|UA|AA|AS|WN|B6)\s?(\d{1,4})\b/i.exec(s || ""); return m ? m[1].toUpperCase() + m[2] : null; };
+  const laDate = (iso) => new Date(iso).toLocaleDateString("en-CA", { timeZone: "America/Los_Angeles" });
+  async function checkGcal() {
+    if (!mcp || !trips.checked) return;
+    const now = new Date();
+    const pad = (n) => String(n).padStart(2, "0");
+    const local = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:00`;
+    const end = new Date(now.getTime() + 180 * 86400e3);
+    try {
+      const r = await mcp.callTool("Google Calendar", "list_events", { startTime: local(now), endTime: local(end), fullText: "Flight", orderBy: "startTime", pageSize: 100 }, { cache: false });
+      const events = (r.payload && r.payload.events) || [];
+      const booked = new Set(trips.flights.map((f) => `${flightId(f.flight_number)}|${laDate(f.depart_utc)}`));
+      gcalStale = events
+        .map((e) => ({ id: e.id, summary: e.summary || "", start: (e.start && (e.start.dateTime || e.start.date)) || "", flight: flightId(e.summary) }))
+        .filter((e) => e.flight && TRACKED.has(e.flight.slice(0, 2)) && e.start && Date.parse(e.start) > now.getTime() && !booked.has(`${e.flight}|${laDate(e.start)}`));
+      gcalNote = "";
+    } catch (e) {
+      gcalStale = [];
+      gcalNote = ["server_not_connected", "not_in_manifest", "approval_required", "consent_required"].includes(e && e.code) ? "Allow this page to use Google Calendar to clean up old flights there too." : "";
+    }
+    render();
+  }
+  function removeGcal(list) {
+    const key = list.length === 1 ? "gcal:" + list[0].id : "gcal:all";
+    return act(key, async () => {
+      let n = 0;
+      for (const g of list) {
+        await mcp.callTool("Google Calendar", "delete_event", { eventId: g.id, notificationLevel: "NONE" });
+        gcalStale = gcalStale.filter((x) => x.id !== g.id);
+        n++;
+      }
+      notes.set("gcal:all", { text: `Removed ${n} old flight${n === 1 ? "" : "s"} from Google Calendar.` });
+    });
+  }
+
+  function applyFix(ids, dismiss, automatic) {
+    const key = ids && ids.length === 1 ? "fix:" + ids[0] : "fix:all";
+    return act(key, async () => {
+      const input = {};
+      if (ids) input.ids = ids;
+      if (dismiss) input.dismiss = true;
+      if (automatic) input.automatic = true;
+      const r = await mcp.callTool(SERVER, T_FIX, input);
+      const done = new Set(ids || trips.fixes.map((f) => f.id));
+      trips.fixes = trips.fixes.filter((f) => !done.has(f.id));
+      if (automatic) trips.automatic = true;
+      const p = (r && r.payload) || {};
+      notes.set("fix:all", { text: dismiss ? "Kept." : `Removed ${p.removed ?? done.size} event${(p.removed ?? done.size) === 1 ? "" : "s"}.` + (automatic ? " Future fixes happen automatically." : "") });
+      try { await mcp.invalidate(SERVER, T_TRIPS); } catch (e) {}
+    });
+  }
+
+  // ------------------------------------------------------------ data
+
+  function watchItems() {
+    if (unwatch.items) unwatch.items();
+    unwatch.items = mcp.watchTool(SERVER, T_LIST, {}, (ev) => {
+      if (ev.type === "data") {
+        const p = ev.result && ev.result.payload;
+        if (!p || !Array.isArray(p.items)) { setStatus("The list came back in a shape this page doesn't understand.", true); return; }
+        items = p.items;
+        showNotice("");
+        const at = ev.result.cache && ev.result.cache.storedAt ? new Date(ev.result.cache.storedAt) : new Date();
+        setStatus("Updated " + at.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" }), true);
+        render();
+      } else handleWatchError(ev.error);
+    }, { refetchInterval: 300000 });
+  }
+
+  function watchSenders() {
+    if (unwatch.senders) unwatch.senders();
+    unwatch.senders = mcp.watchTool(SERVER, T_SENDERS, {}, (ev) => {
+      if (ev.type === "data") {
+        const p = ev.result && ev.result.payload;
+        if (p && Array.isArray(p.senders)) { senders = p.senders; mailboxes = p.mailboxes || []; sendersLoaded = true; render(); }
+      } else handleWatchError(ev.error);
+    }, { refetchInterval: 600000 });
+  }
+
+  function handleWatchError(error) {
+    const authz = ["needs_reauth", "server_not_connected", "blocked_by_policy", "approval_required", "not_in_manifest", "consent_required"];
+    if (authz.includes(error && error.code)) { items = []; senders = []; render(); }
+    showNotice(messageFor(error, false));
+    setStatus(items.length ? "Showing the last list loaded." : "Not loaded.", true);
+  }
+
+  async function act(key, fn) {
+    if (!mcp || busy.has(key)) return;
+    busy.add(key); notes.delete(key); render();
+    try { await fn(); }
+    catch (err) { notes.set(key, { text: messageFor(err, true), err: true }); }
+    finally { busy.delete(key); render(); }
+  }
+
+  function restore(it) {
+    return act("restore:" + it.id, async () => {
+      const r = await mcp.callTool(SERVER, T_RESTORE, { id: it.id });
+      const p = r && r.payload;
+      it.restored = (p && p.restored) || new Date().toISOString();
+      try { await mcp.invalidate(SERVER, T_LIST); } catch (e) {}
+    });
+  }
+
+  function unsubscribe(s) {
+    const key = "unsub:" + s.mailbox + "|" + s.sender;
+    return act(key, async () => {
+      const r = await mcp.callTool(SERVER, T_UNSUB, { mailbox: s.mailbox, sender: s.sender });
+      const p = (r && r.payload) || {};
+      s.unsubscribe = p.status || "done";
+      notes.set(key, { text: p.note || "Done.", err: p.status !== "done", link: p.link || "" });
+      try { await mcp.invalidate(SERVER, T_SENDERS); } catch (e) {}
+    });
+  }
+
+  function setRule(s, action) {
+    const key = "rule:" + s.mailbox + "|" + s.sender;
+    return act(key, async () => {
+      await mcp.callTool(SERVER, T_RULE, { mailbox: s.mailbox, sender: s.sender, action });
+      if (action === "ignore") { s.suggest = null; notes.set(key, { text: "Won't suggest this one again." }); }
+      else {
+        s.rule = action === "none" ? null : action;
+        s.suggest = null;
+        notes.set(key, { text: action === "none" ? "Stopped. Their email stays in the Inbox now." : "Starts within 15 minutes." });
+      }
+      try { await mcp.invalidate(SERVER, T_SENDERS); } catch (e) {}
+    });
+  }
+
+  document.querySelectorAll(".tab").forEach((t) => t.addEventListener("click", () => {
+    tab = t.dataset.tab;
+    try { localStorage.setItem("cleared-mail-tab", tab); } catch (e) {}
+    render();
+  }));
+
+  $("refresh").addEventListener("click", async () => {
+    if (!mcp) return;
+    setStatus("Refreshing...", false);
+    try { await mcp.invalidate(SERVER); } catch (e) {}
+    watchItems(); watchSenders(); watchTrips();
+  });
+
+  function markSeen(source) {
+    act("seen:" + source, async () => {
+      await mcp.callTool(SERVER, T_SEEN, { source });
+      items = items.filter((i) => i.source !== source);
+      try { await mcp.invalidate(SERVER, T_LIST); } catch (e) {}
+    });
+  }
+
+  let clearing = false;
+  $("clear-now").addEventListener("click", async () => {
+    if (!mcp || clearing) return;
+    clearing = true;
+    const btn = $("clear-now"), note = $("clear-note");
+    btn.disabled = true; btn.textContent = "Clearing...";
+    note.textContent = "Starting...";
+    try {
+      const r = await mcp.callTool(SERVER, T_CLEAR, {});
+      const p = (r && r.payload) || {};
+      note.textContent = [p.pc, Array.isArray(p.gmail) && p.gmail.length ? "Omni is clearing " + p.gmail.join(", ") + "." : "", "The lists refresh in about a minute."].filter(Boolean).join(" ");
+      setTimeout(async () => {
+        try { await mcp.invalidate(SERVER, T_LIST); } catch (e) {}
+        watchItems();
+        note.textContent = "Done. Lists refreshed at " + new Date().toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" }) + ".";
+        btn.disabled = false; btn.textContent = "Clear now"; clearing = false;
+      }, 70000);
+    } catch (err) {
+      note.textContent = messageFor(err, true);
+      btn.disabled = false; btn.textContent = "Clear now"; clearing = false;
+    }
+  });
+
+  render();
+  (async () => {
+    mcp = window.claude && window.claude.use ? await window.claude.use("mcp") : null;
+    if (!mcp) {
+      setStatus("Not connected.", false);
+      showNotice("This page reads your Outlook connector, so open it on claude.ai while signed in.");
+      $("list").replaceChildren(el("li", "empty", "Nothing to show without the Outlook connector."));
+      return;
+    }
+    watchItems();
+    watchSenders();
+    watchTrips();
+    sample = window.claude && window.claude.use ? await window.claude.use("sample") : null;
+    render();
+  })();
+  $("searchbar").addEventListener("submit", (e) => { e.preventDefault(); runFind($("q").value); });
+</script>

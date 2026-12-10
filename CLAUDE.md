@@ -10,3 +10,9 @@ Never move a repo between the two accounts, never add one account as a collabora
 ---
 
 @AGENTS.md
+
+---
+
+# Cleared Mail artifact
+
+The pinned claude.ai page "Cleared Mail" is built from `artifacts/cleared-mail/index.html`. Edit that file, commit, then republish it to the existing artifact as described in `artifacts/cleared-mail/README.md`. Never create a second artifact for it.
