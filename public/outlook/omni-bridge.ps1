@@ -936,7 +936,7 @@ function Parse-LinkedIn($m) {
     if (-not $mm.Success) { continue }
     $title = $mm.Groups[1].Value.Trim()
     $id = $mm.Groups[2].Value
-    if (-not $title -or $title -match '\[JOB' -or $title -match '^View job' -or $seen.ContainsKey($id)) { continue }
+    if (-not $title -or $title -match '\[JOB' -or $title -match '^(View job|(New )?jobs similar to|Explore new jobs)' -or $seen.ContainsKey($id)) { continue }
     $seen[$id] = $true
     $detail = ''; $extra = ''
     if ($i + 1 -lt $lines.Count -and $lines[$i + 1] -match ' \u00B7 ') { $detail = $lines[$i + 1] -replace ' \u00B7 ', ' - ' }

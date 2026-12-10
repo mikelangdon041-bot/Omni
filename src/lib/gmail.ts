@@ -167,7 +167,8 @@ export function parseLinkedIn(m: { subject: string; text: string }): Item[] {
     if (!mm) continue;
     const title = mm[1].trim();
     const id = mm[2];
-    if (!title || title.includes("[JOB") || /^View job/i.test(title) || seen.has(id)) continue;
+    // Skip section headings that link to a job ("Jobs similar to X at Y").
+    if (!title || title.includes("[JOB") || /^(View job|(New )?jobs similar to|Explore new jobs)/i.test(title) || seen.has(id)) continue;
     seen.add(id);
     const detail = lines[i + 1]?.includes(" · ") ? lines[i + 1].replace(/ · /g, " - ") : "";
     const extra = /^\$[\d,.]+K?/.test(lines[i + 2] || "") ? lines[i + 2] : "";
